@@ -5,8 +5,9 @@
 //! - Each chip's IRQ_N raises `IO_IRQ_BANK0` on a falling edge; the handler calls
 //!   `on_interrupt()` for that chip. The transport is still the blocking
 //!   `EmbeddedHalImplementation`, so DMA is not involved yet.
-//! - The transmit signal (`FlagSignal`) is turned into a "kick": thread mode sees the flag and
-//!   pends `IO_IRQ_BANK0`, and the handler calls `on_interrupt()`, which starts the transmit.
+//! - The service signal (`FlagSignal`: a frame was queued, or receive-ring space the driver was
+//!   stalled on was freed) is turned into a "kick": thread mode sees the flag and pends
+//!   `IO_IRQ_BANK0`, and the handler calls `on_interrupt()`.
 //! - When `on_interrupt()` returns `Service::CallAgain` (it stopped at `MAX_CHUNKS_PER_CALL`
 //!   with work left), the handler re-pends itself for that chip.
 //! - Thread mode only touches the smoltcp halves (`TC6LowPrio`): queue frames, take received ones.
@@ -35,7 +36,7 @@ use rp235x_hal::pac::{self, interrupt};
 static CHIP_A: Mutex<RefCell<Option<(Hi, IrqPin)>>> = Mutex::new(RefCell::new(None));
 static CHIP_B: Mutex<RefCell<Option<(HiB, IrqPinB)>>> = Mutex::new(RefCell::new(None));
 
-/// Thread mode has seen the chip's transmit signal; the handler should start transmitting.
+/// Thread mode has seen the chip's service signal; the handler should run `on_interrupt()`.
 static KICK_A: AtomicBool = AtomicBool::new(false);
 static KICK_B: AtomicBool = AtomicBool::new(false);
 
@@ -47,7 +48,7 @@ static AGAIN_B: AtomicBool = AtomicBool::new(false);
 struct Stats {
     /// Falling edges on IRQ_N that reached the handler.
     edges: AtomicU32,
-    /// Transmit kicks handled.
+    /// Service-signal kicks handled.
     kicks: AtomicU32,
     /// `on_interrupt()` calls that returned `CallAgain`.
     call_again: AtomicU32,
@@ -213,7 +214,7 @@ mod tests {
         }
     }
 
-    /// Turn the transmit signals into kicks for the interrupt handler.
+    /// Turn the service signals into kicks for the interrupt handler.
     fn forward_kicks() {
         let mut pend = false;
         if board::take_tx_pending() {
@@ -403,7 +404,8 @@ mod tests {
     /// B's application stops taking frames for a while, so B's receive ring fills (8 KiB, about
     /// four full-size frames) while A keeps sending. Then B drains. Frames the chip had to drop
     /// while the ring was full are lost (not a driver bug), so this checks that B *recovers*:
-    /// after the drain, a last frame from A must still arrive.
+    /// after the drain, a last frame from A must still arrive. Stalled for good (2026-11-22)
+    /// until releasing a frame woke a starved driver through the `ServiceSignal`.
     #[test]
     #[timeout(10)]
     fn receive_ring_full_then_recovers(mut l: Link) {

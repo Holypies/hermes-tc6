@@ -15,6 +15,7 @@ use bbqueue::traits::coordination::cas::AtomicCoord;
 use bbqueue::traits::notifier::polling::Polling;
 use bbqueue::traits::storage::Inline;
 use embedded_dma::{ReadBuffer, WriteBuffer};
+use core::sync::atomic::{AtomicBool, Ordering, fence};
 use smoltcp::phy::DeviceCapabilities;
 
 mod bring_up;
@@ -156,6 +157,10 @@ pub const MIN_TX_RING: usize = 2 * TX_RECORD_MAX + 1;
 pub struct HermesStorage<const RX_N: usize, const TX_N: usize> {
     rx: Ring<RX_N>,
     tx: Ring<TX_N>,
+    /// Set by the high-prio side while it is trying to get a receive grant, cleared once it has
+    /// one. If the low-prio side finds it set after releasing a received frame, the high-prio
+    /// side may be stalled on a full receive ring, so it fires the [`ServiceSignal`].
+    rx_starved: AtomicBool,
 }
 
 impl<const RX_N: usize, const TX_N: usize> HermesStorage<RX_N, TX_N> {
@@ -163,6 +168,7 @@ impl<const RX_N: usize, const TX_N: usize> HermesStorage<RX_N, TX_N> {
         Self {
             rx: Ring::new(),
             tx: Ring::new(),
+            rx_starved: AtomicBool::new(false),
         }
     }
 }
@@ -173,14 +179,21 @@ impl<const RX_N: usize, const TX_N: usize> Default for HermesStorage<RX_N, TX_N>
     }
 }
 
-/// Implemented by the application to wake the high-priority side when the low-priority side has
-/// queued a frame to transmit. It is called from the low-priority context, so it should not
-/// service the chip itself: pend the interrupt (or spawn the RTIC task) that calls
-/// [`TC6HighPrio::on_interrupt`], which starts the transmit from idle. Without this, a
-/// pure-transmit workload would never get serviced, since the chip's IRQ_N only fires on
-/// chip-initiated events.
-pub trait TransmitSignal {
-    fn signal(&mut self);
+/// Implemented by the application so the low-priority side can ask for the high-priority side
+/// to run. It is called from the low-priority context, so it should not service the chip
+/// itself: pend the interrupt (or spawn the RTIC task) that calls [`TC6HighPrio::on_interrupt`].
+///
+/// The low-priority side signals when:
+/// - a frame has been queued for transmit (every time). The chip's IRQ_N only fires on
+///   chip-initiated events, so without this a pure-transmit workload would never be serviced.
+/// - a received frame was released while the high-priority side was stalled on a full receive
+///   ring (only then). The chip will not raise IRQ_N for data it already reported, so without
+///   this the receive path would stay stuck after the application drains the ring.
+///
+/// `signal` takes `&self` because the receive and transmit tokens smoltcp holds at the same
+/// time both need it; pending an interrupt or setting an atomic flag needs no `&mut` anyway.
+pub trait ServiceSignal {
+    fn signal(&self);
 }
 
 /// Owned by the high-priority context (e.g. the TC6 IRQ task): services the chip over SPI.
@@ -226,6 +239,8 @@ where
     // unmasked, spec Section 7.3.7 / 7.7). Cleared by `service_extended_status`, which reads
     // STATUS0 and write-1-to-clears it, and by `configure`.
     extended_status_pending: bool,
+    // `HermesStorage::rx_starved`: raised around every receive grant attempt in `handle_idle`.
+    rx_starved: &'s AtomicBool,
     // Poll budget for the blocking register functions: `Config::transfer_poll_limit` from the
     // last `configure`, or the default before that.
     transfer_poll_limit: u32,
@@ -234,11 +249,12 @@ where
 /// Owned by the low-priority context (e.g. `idle`): implements `smoltcp::phy::Device`.
 pub struct TC6LowPrio<'s, S, const RX_N: usize, const TX_N: usize>
 where
-    S: TransmitSignal,
+    S: ServiceSignal,
 {
     rx_consumer: RingConsumer<'s, RX_N>,
     tx_producer: RingProducer<'s, TX_N>,
-    transmit_signal: S, // poked whenever a frame is committed to `tx_producer`
+    signal: S, // see `ServiceSignal` for when it is poked
+    rx_starved: &'s AtomicBool, // `HermesStorage::rx_starved`
 }
 
 /// Splits the driver into its high-priority (IRQ) and low-priority (smoltcp) halves.
@@ -253,14 +269,14 @@ where
 pub fn split<'s, T, S, const RX_N: usize, const TX_N: usize>(
     interface: T,
     storage: &'s mut HermesStorage<RX_N, TX_N>,
-    transmit_signal: S,
+    signal: S,
 ) -> (
     TC6HighPrio<'s, T, RX_N, TX_N>,
     TC6LowPrio<'s, S, RX_N, TX_N>,
 )
 where
     T: Tc6Interface,
-    S: TransmitSignal,
+    S: ServiceSignal,
 {
     // Post-monomorphization checks: too-small rings would only surface at runtime, as grants
     // that can never succeed.
@@ -310,12 +326,14 @@ where
             rx_chunks_available: 0,
             tx_credits: 0,
             extended_status_pending: false,
+            rx_starved: &storage.rx_starved,
             transfer_poll_limit: DEFAULT_TRANSFER_POLL_LIMIT,
         },
         TC6LowPrio {
             rx_consumer,
             tx_producer,
-            transmit_signal,
+            signal,
+            rx_starved: &storage.rx_starved,
         },
     )
 }
@@ -327,7 +345,7 @@ where
 pub fn split_configured<'s, T, S, const RX_N: usize, const TX_N: usize>(
     interface: T,
     storage: &'s mut HermesStorage<RX_N, TX_N>,
-    transmit_signal: S,
+    signal: S,
     config: &Config,
 ) -> Result<
     (
@@ -338,9 +356,9 @@ pub fn split_configured<'s, T, S, const RX_N: usize, const TX_N: usize>(
 >
 where
     T: Tc6Interface,
-    S: TransmitSignal,
+    S: ServiceSignal,
 {
-    let (mut hi, lo) = split(interface, storage, transmit_signal);
+    let (mut hi, lo) = split(interface, storage, signal);
     hi.configure(config)?;
     Ok((hi, lo))
 }

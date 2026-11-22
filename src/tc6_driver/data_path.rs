@@ -22,7 +22,7 @@ where
 {
     /// Service the chip. Call this from every interrupt source the chip/interface can raise: the
     /// TC6 chip's own IRQ pin *and* whatever signals SPI/DMA transfer completion (often a separate
-    /// vector), and whenever the [`TransmitSignal`] fires (it starts a transmit from idle). It is
+    /// vector), and whenever the [`ServiceSignal`] fires (it starts a transmit from idle). It is
     /// re-entrant/idempotent - it just re-checks `driver_state` /
     /// [`Tc6Interface::transfer_complete`] rather than assuming which source triggered it, so
     /// spurious or overlapping calls are fine.
@@ -399,11 +399,20 @@ where
         // do we have a receive buffer ready to fill? if not, take a worst-case grant from the
         // receive ring for the tc6 chip to fill
         if self.current_receive_buffer.is_none() {
+            // Raise `rx_starved` *before* trying, so a release by the low-prio side that races
+            // with a failing grant is guaranteed to see it and signal (see
+            // `TC6DriverRxToken::release` for the fence pairing). Cleared again on success; the
+            // worst case is one spurious signal.
+            self.rx_starved.store(true, Ordering::Relaxed);
+            fence(Ordering::SeqCst);
             self.current_receive_buffer = self
                 .rx_producer
                 .grant(RX_GRANT as u16)
                 .ok()
                 .map(FrameBuffer::fresh);
+            if self.current_receive_buffer.is_some() {
+                self.rx_starved.store(false, Ordering::Relaxed);
+            }
             match self.current_receive_buffer.as_mut() {
                 Some(buf) => {
                     // A stashed frame start from the previous chunk's tail (see

@@ -28,7 +28,7 @@ use rp235x_hal::{
 pub use hermes_tc6;
 use hermes_tc6::embedded_io_implementation::EmbeddedHalImplementation;
 use hermes_tc6::tc6_driver::{
-    self, HermesStorage, RegisterError, TC6HighPrio, TC6LowPrio, TransmitSignal,
+    self, HermesStorage, RegisterError, ServiceSignal, TC6HighPrio, TC6LowPrio,
 };
 use hermes_tc6::tc6_footer::ReceiveFooter;
 use hermes_tc6::tc6_header::{ControlHeader, TransmitHeader};
@@ -254,13 +254,14 @@ pub fn set_spi_hz_b(iface: &mut IfaceB, peri_hz: HertzU32, hz: u32) -> u32 {
         .to_Hz()
 }
 
-/// Polling transmit signal: [`TC6LowPrio`] sets the flag; whoever services the chip sees it
-/// (see [`take_tx_pending`]) and calls `on_interrupt`, which starts the transmit.
+/// Polling service signal: [`TC6LowPrio`] sets the flag (a frame was queued, or receive-ring space
+/// the driver was stalled on was freed); whoever services the chip sees it (see
+/// [`take_tx_pending`]) and calls `on_interrupt`.
 pub struct FlagSignal(&'static AtomicBool);
 static TX_PENDING: AtomicBool = AtomicBool::new(false);
 static TX_PENDING_B: AtomicBool = AtomicBool::new(false);
-impl TransmitSignal for FlagSignal {
-    fn signal(&mut self) {
+impl ServiceSignal for FlagSignal {
+    fn signal(&self) {
         self.0.store(true, Ordering::Release);
     }
 }

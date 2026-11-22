@@ -48,7 +48,7 @@ stream of minimum-size frames (on the order of ~1700 clock cycles per frame budg
   │                   │ ◄───────(frames)──────── │                  │
   │  on_interrupt()   │  transmit ring (bbqueue) │  smoltcp Device  │
   │  on_transmit_...  │                          │  (receive/       │
-  │  configure()      │        TransmitSignal    │   transmit)      │
+  │  configure()      │        ServiceSignal     │   transmit)      │
   │  begin_register_* │ ◄────────(wake)───────── │                  │
   └────────┬──────────┘                          └──────────────────┘
            │ Tc6Interface  (begin_send_block / begin_control_transaction /
@@ -62,12 +62,12 @@ stream of minimum-size frames (on the order of ~1700 clock cycles per frame budg
 ```
 
 - `split()` / `split_configured()` take a `Tc6Interface`, a `&'s mut HermesStorage` and a
-  `TransmitSignal`, and return the `(TC6HighPrio<'s, ..>, TC6LowPrio<'s, ..>)` pair. The halves
+  `ServiceSignal`, and return the `(TC6HighPrio<'s, ..>, TC6LowPrio<'s, ..>)` pair. The halves
   borrow the storage for `'s`.
 - The high-priority side is driven by `on_interrupt()`. Call it from the chip's IRQ line, from
-  SPI/DMA transfer-completion, and when `TransmitSignal::signal()` fires (the low-prio side
-  queued a frame; the signal should pend the context that calls `on_interrupt()`, not call it
-  directly). If it returns `Service::CallAgain` it stopped at `MAX_CHUNKS_PER_CALL` with work
+  SPI/DMA transfer-completion, and when `ServiceSignal::signal()` fires (the low-prio side
+  queued a frame, or freed receive-ring space the driver was stalled on; the signal should pend
+  the context that calls `on_interrupt()`, not call it directly). If it returns `Service::CallAgain` it stopped at `MAX_CHUNKS_PER_CALL` with work
   left, and the chip will not interrupt again for that work: arrange another call.
 - Register access goes through the high-prio side, in one of two ways:
   - Blocking: `read_register()` / `write_register()` (and the multi-register
@@ -109,7 +109,7 @@ transmit ring of `TX_N` bytes. It is big, so give it a `static` home (RTIC
 `#[init(local = [...])]`, `StaticCell`, or a `static mut` behind a taken flag), not the stack.
 
 ```rust
-use hermes_tc6::tc6_driver::{self, Config, HermesStorage, TransmitSignal};
+use hermes_tc6::tc6_driver::{self, Config, HermesStorage, ServiceSignal};
 use hermes_tc6::embedded_io_implementation::EmbeddedHalImplementation;
 
 // RX_N >= MIN_RX_RING (3311), TX_N >= MIN_TX_RING (3085); checked at compile time
@@ -119,8 +119,8 @@ const TX_N: usize = 8192;
 // ... in #[init]: get a `storage: &'static mut HermesStorage<RX_N, TX_N>` ...
 
 struct Signal; // pend the high-prio task / software IRQ
-impl TransmitSignal for Signal {
-    fn signal(&mut self) { /* e.g. rtic::pend(Interrupt::TC6_TX) */ }
+impl ServiceSignal for Signal {
+    fn signal(&self) { /* e.g. rtic::pend(Interrupt::TC6) */ }
 }
 
 let iface = EmbeddedHalImplementation::new(spi_device); // spi_device: embedded-hal SpiDevice, mode 0
@@ -370,7 +370,7 @@ No peer node is needed for any of these. Ticked items are covered by `tests/sing
       Check that TX credits recover, there is no `TXBOE`, and the MAC statistics counters
       (MMS 1) move. Collision counters on the unterminated line are informative too.
 - [ ] **smoltcp on top**: hook `TC6LowPrio` into a smoltcp `Interface` and send periodic
-      UDP broadcasts / ARP. This exercises `phy::Device` and `TransmitSignal`.
+      UDP broadcasts / ARP. This exercises `phy::Device` and `ServiceSignal`.
 
 **Timing and robustness** (logic analyzer on SCLK/CS_N/SDI/SDO/IRQ_N)
 

@@ -999,3 +999,66 @@ fn rx_ring_full_recovers_once_low_prio_drains() {
     let h = tc6_header::TransmitHeader::from_raw(c.header);
     assert!(c.joined && !h.dv() && !h.norx(), "plain receive-only chunk");
 }
+
+/// In normal operation (the high-prio side has its receive grant), taking frames out of the
+/// ring must not wake the high-prio side: there is nothing for it to do.
+#[test]
+fn consuming_a_frame_does_not_signal_when_not_starved() {
+    setup!(hi, lo, SpyInterface::default(), CountingSignal::default());
+    hi.sync_established = true;
+
+    assert!(commit_rx_frame(&mut hi, &ethernet_like(60)));
+    hi.handle_idle().unwrap();
+    assert!(hi.current_receive_buffer.is_some(), "grant taken, not starved");
+
+    let (rx, _tx) = lo.receive(Instant::ZERO).expect("rx token");
+    rx.consume(|_| {});
+    assert_eq!(lo.signal.count(), 0);
+}
+
+/// The chip will not raise IRQ_N again for receive data it already reported (spec 7.7), so a
+/// high-prio side stalled on a full receive ring needs the low-prio side to wake it once space
+/// is freed - once, not for every frame drained (stalled on silicon, 2026-11-22).
+#[test]
+fn freeing_space_in_a_full_receive_ring_signals_once() {
+    setup!(hi, lo, SpyInterface::default(), CountingSignal::default());
+    hi.sync_established = true;
+
+    let frame = ethernet_like(MAX_RX_FRAME);
+    while commit_rx_frame(&mut hi, &frame) {}
+    hi.handle_idle().unwrap();
+    assert!(hi.current_receive_buffer.is_none(), "ring full: starved");
+    assert_eq!(lo.signal.count(), 0);
+
+    // (each pair in its own block: the paired tx token holds the one transmit grant)
+    {
+        let (rx, _tx) = lo.receive(Instant::ZERO).expect("rx token");
+        rx.consume(|_| {});
+    }
+    assert_eq!(lo.signal.count(), 1, "first freed frame wakes the high-prio side");
+
+    {
+        let (rx, _tx) = lo.receive(Instant::ZERO).expect("rx token");
+        rx.consume(|_| {});
+    }
+    assert_eq!(lo.signal.count(), 1, "later frames do not signal again");
+
+    hi.handle_idle().unwrap();
+    assert!(hi.current_receive_buffer.is_some(), "the woken side gets its grant");
+}
+
+/// An rx token smoltcp drops unconsumed also releases its frame, so it must also wake a
+/// starved high-prio side.
+#[test]
+fn dropping_an_rx_token_while_starved_also_signals() {
+    setup!(hi, lo, SpyInterface::default(), CountingSignal::default());
+    hi.sync_established = true;
+
+    let frame = ethernet_like(MAX_RX_FRAME);
+    while commit_rx_frame(&mut hi, &frame) {}
+    hi.handle_idle().unwrap();
+    assert!(hi.current_receive_buffer.is_none());
+
+    drop(lo.receive(Instant::ZERO).expect("rx token"));
+    assert_eq!(lo.signal.count(), 1);
+}

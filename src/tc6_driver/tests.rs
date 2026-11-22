@@ -29,18 +29,23 @@ const TX_N: usize = 8192; // transmit ring bytes (>= MIN_TX_RING)
 // --------------------------------------------------------------------------------------
 
 struct NoopSignal;
-impl TransmitSignal for NoopSignal {
-    fn signal(&mut self) {}
+impl ServiceSignal for NoopSignal {
+    fn signal(&self) {}
 }
 
 /// Counts how many times the low-prio side asked to wake the high-prio side.
 #[derive(Default)]
 struct CountingSignal {
-    count: usize,
+    count: core::cell::Cell<usize>,
 }
-impl TransmitSignal for CountingSignal {
-    fn signal(&mut self) {
-        self.count += 1;
+impl CountingSignal {
+    fn count(&self) -> usize {
+        self.count.get()
+    }
+}
+impl ServiceSignal for CountingSignal {
+    fn signal(&self) {
+        self.count.set(self.count.get() + 1);
     }
 }
 
@@ -505,7 +510,7 @@ fn commit_rx_frame<T: Tc6Interface>(hi: &mut TC6HighPrio<'_, T, RX_N, TX_N>, fra
 }
 
 /// Queues full-MTU frames on the low-prio side until `transmit()` refuses. Returns how many fit.
-fn fill_tx_ring<S: TransmitSignal>(lo: &mut TC6LowPrio<'_, S, RX_N, TX_N>) -> usize {
+fn fill_tx_ring<S: ServiceSignal>(lo: &mut TC6LowPrio<'_, S, RX_N, TX_N>) -> usize {
     let mut n = 0;
     while let Some(tok) = lo.transmit(Instant::ZERO) {
         tok.consume(ETHERNET_MTU, |_| {});
