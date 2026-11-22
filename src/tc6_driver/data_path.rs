@@ -1,7 +1,20 @@
-//! Data path: data chunks in both directions, driven by `on_interrupt` / `on_transmit_ready`
+//! Data path: data chunks in both directions, driven by `on_interrupt`
 //! (TC6 spec Sections 7.3 and 7.7).
 
 use super::*;
+
+/// What [`TC6HighPrio::on_interrupt`] needs from its caller next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[must_use = "on CallAgain the caller must arrange another on_interrupt call, or the data path stalls"]
+pub enum Service {
+    /// Nothing more to do until the next interrupt (chip IRQ, transfer completion) or
+    /// transmit signal.
+    WaitForInterrupt,
+    /// Stopped at [`TC6HighPrio::MAX_CHUNKS_PER_CALL`] with work left. The chip will **not**
+    /// raise another interrupt for it: call `on_interrupt` again soon.
+    CallAgain,
+}
 
 impl<'s, T, const RX_N: usize, const TX_N: usize> TC6HighPrio<'s, T, RX_N, TX_N>
 where
@@ -9,83 +22,88 @@ where
 {
     /// Service the chip. Call this from every interrupt source the chip/interface can raise: the
     /// TC6 chip's own IRQ pin *and* whatever signals SPI/DMA transfer completion (often a separate
-    /// vector). It is re-entrant/idempotent - it just re-checks `driver_state` /
+    /// vector), and whenever the [`TransmitSignal`] fires (it starts a transmit from idle). It is
+    /// re-entrant/idempotent - it just re-checks `driver_state` /
     /// [`Tc6Interface::transfer_complete`] rather than assuming which source triggered it, so
     /// spurious or overlapping calls are fine.
     ///
     /// # Draining and interface requirements
     ///
-    /// One `on_interrupt` call services the chip until there is nothing left to do: after each
-    /// chunk completes the footer's `RCA` (receive chunks available) and `TXC` (transmit credits)
-    /// are read, and the loop keeps issuing chunks while the MAC-PHY still has receive data
-    /// buffered or the host has a transmit chunk it has credit to send (TC6 spec Section 7.7).
-    /// When both are exhausted it returns and waits for the next interrupt.
+    /// One call services the chip until there is nothing left to do: after each chunk completes
+    /// the footer's `RCA` (receive chunks available) and `TXC` (transmit credits) are read, and
+    /// the loop keeps issuing chunks while the MAC-PHY still has receive data buffered or the
+    /// host has a transmit chunk it has credit to send (TC6 spec Section 7.7).
     ///
-    /// The loop also yields whenever [`Tc6Interface::transfer_complete`] reports a transfer still
+    /// The loop also stops whenever [`Tc6Interface::transfer_complete`] reports a transfer still
     /// in flight (`Ok(false)`), which is how a DMA/async interface hands control back between
-    /// chunks; the next completion interrupt re-enters here. A **fully blocking** interface (e.g.
-    /// the ready-made `EmbeddedHalImplementation`, whose `transfer_complete` is hard-coded `true`)
-    /// never yields that way, so a genuinely long receive burst is drained inside a single call -
-    /// capped at [`Self::MAX_INTERRUPT_STEPS`] chunks, after which it returns and resumes on the
-    /// next interrupt.
-    pub fn on_interrupt(&mut self) -> Result<(), T::Error> {
-        // we might have a frame to receive
-        let mut steps = 0u32;
+    /// chunks; the completion interrupt re-enters here. A transfer that is already complete when
+    /// polled (any blocking interface, or a DMA transfer that beat the CPU) keeps the loop going,
+    /// so at most [`Self::MAX_CHUNKS_PER_CALL`] chunks are completed per call to bound the time
+    /// spent in the interrupt.
+    ///
+    /// # The return value: call again, or wait
+    ///
+    /// The MAC-PHY only re-asserts IRQ_N on a *transition* (spec Section 7.7): receive data
+    /// arriving after a footer that reported `RCA = 0`, transmit credits reaching `TXCTHRESH`
+    /// after a footer below it, or a new extended-status event. If this function stops with work
+    /// still pending, no interrupt will come for it. So when it returns
+    /// [`Service::CallAgain`] the caller **must** arrange another call soon (pend the interrupt
+    /// again, re-spawn the task, ...); otherwise the data path stalls. Returning through the
+    /// caller rather than looping here lets equal- or higher-priority work run in between.
+    /// [`Service::WaitForInterrupt`] means the next interrupt or transmit signal is enough.
+    ///
+    /// `WaitForInterrupt` is also returned when the chip has receive data but the receive ring
+    /// has no room for another frame: calling again could not make progress until the
+    /// application takes frames out of the ring.
+    pub fn on_interrupt(&mut self) -> Result<Service, T::Error> {
+        let mut chunks = 0u32;
         loop {
-            if steps >= Self::MAX_INTERRUPT_STEPS {
-                warn!(
-                    "tc6: on_interrupt hit its {}-step cap (blocking interface draining a long \
-                     burst, or a burst larger than the cap) - resuming on the next interrupt",
-                    Self::MAX_INTERRUPT_STEPS
-                );
-                break;
-            }
-            steps += 1;
             match self.driver_state {
                 TC6DriverState::Idle => {
                     self.handle_idle()?;
                     if matches!(self.driver_state, TC6DriverState::Idle) {
                         // `handle_idle` started nothing (not configured yet, or no receive
-                        // buffer / transmit frame available) - stop spinning.
-                        break;
+                        // buffer / transmit frame available) - stop; calling again can't help.
+                        return Ok(Service::WaitForInterrupt);
                     }
                 }
-                TC6DriverState::WaitingForTransmitComplete => {
-                    if self.interface.transfer_complete()? {
-                        self.handle_transmit_complete()?;
-                        // `handle_transmit_complete` refreshed `rx_chunks_available` /
-                        // `tx_credits` from the footer. Stop here unless the chip still has
-                        // receive data or a credited transmit is waiting - otherwise a blocking
-                        // interface would re-arm a pointless receive poll every step until the
-                        // cap (spec Section 7.7: stop reading at RCA = 0).
-                        if !self.data_path_has_work() {
-                            break;
-                        }
-                    } else {
-                        break;
+                TC6DriverState::WaitingForTransmitComplete
+                | TC6DriverState::WaitingForControlComplete => {
+                    if !self.interface.transfer_complete()? {
+                        // In flight: the transfer-complete interrupt brings us back.
+                        return Ok(Service::WaitForInterrupt);
                     }
-                }
-                TC6DriverState::WaitingForControlComplete => {
-                    if self.interface.transfer_complete()? {
+                    if matches!(self.driver_state, TC6DriverState::WaitingForControlComplete) {
                         self.handle_control_complete()?;
-                        if !self.data_path_has_work() {
-                            break;
-                        }
                     } else {
-                        break;
+                        self.handle_transmit_complete()?;
+                    }
+                    // The completion refreshed `rx_chunks_available` / `tx_credits` from the
+                    // footer. Stop unless the chip still has receive data or a credited transmit
+                    // is waiting (spec Section 7.7: stop reading at RCA = 0).
+                    if !self.data_path_has_work() {
+                        return Ok(Service::WaitForInterrupt);
+                    }
+                    chunks += 1;
+                    if chunks >= Self::MAX_CHUNKS_PER_CALL {
+                        debug!(
+                            "tc6: on_interrupt completed {} chunks with work left - CallAgain",
+                            Self::MAX_CHUNKS_PER_CALL
+                        );
+                        return Ok(Service::CallAgain);
                     }
                 }
             }
         }
-        Ok(())
     }
 
-    /// Upper bound on chunks [`on_interrupt`](Self::on_interrupt) will service in one call before
-    /// returning (it resumes on the next interrupt). With a DMA/async interface the loop yields
-    /// well before this via [`Tc6Interface::transfer_complete`]; the cap only bites when a fully
-    /// blocking interface is draining a long receive burst in one go. The 5-bit footer `RCA`
-    /// field tops out at 31, so 64 covers a maximal burst plus interleaved transmit chunks.
-    pub const MAX_INTERRUPT_STEPS: u32 = 64;
+    /// Most transfers (data chunks or control transactions) one [`on_interrupt`] call completes
+    /// before it returns [`Service::CallAgain`]. Only reachable when transfers complete as fast
+    /// as they are polled (a blocking interface, or DMA outrunning the CPU). At 15 MHz SPI, 64
+    /// chunks of 68 bytes take about 2.3 ms.
+    ///
+    /// [`on_interrupt`]: Self::on_interrupt
+    pub const MAX_CHUNKS_PER_CALL: u32 = 64;
 
     /// Whether [`on_interrupt`](Self::on_interrupt) should issue another data chunk rather than
     /// stop and wait for the next interrupt (TC6 spec Section 7.7): a queued control transaction
@@ -123,18 +141,6 @@ where
     /// keeps the frame in the ring.
     fn tx_frame_ready(&self) -> bool {
         self.tx_consumer.read().is_ok()
-    }
-
-    // This should be called whenever the low-prio side may have queued a frame to transmit:
-    // either from whatever `TransmitSignal::signal` triggers, or from periodic polling if the
-    // caller would rather not wire up a signal at all.
-    pub fn on_transmit_ready(&mut self) -> Result<(), T::Error> {
-        if !matches!(self.driver_state, TC6DriverState::Idle) {
-            // still waiting for the previous transfer to complete, so we can't start a new one yet
-            return Ok(());
-        }
-        self.handle_idle()?;
-        Ok(())
     }
 
     pub(super) fn handle_transmit_complete(&mut self) -> Result<(), T::Error> {

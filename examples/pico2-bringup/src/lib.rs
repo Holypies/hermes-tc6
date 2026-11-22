@@ -254,8 +254,8 @@ pub fn set_spi_hz_b(iface: &mut IfaceB, peri_hz: HertzU32, hz: u32) -> u32 {
         .to_Hz()
 }
 
-/// Polling transmit signal: [`TC6LowPrio`] sets the flag, the main loop calls
-/// `on_transmit_ready` when it sees it (see [`take_tx_pending`]).
+/// Polling transmit signal: [`TC6LowPrio`] sets the flag; whoever services the chip sees it
+/// (see [`take_tx_pending`]) and calls `on_interrupt`, which starts the transmit.
 pub struct FlagSignal(&'static AtomicBool);
 static TX_PENDING: AtomicBool = AtomicBool::new(false);
 static TX_PENDING_B: AtomicBool = AtomicBool::new(false);
@@ -422,5 +422,55 @@ pub mod raw {
     /// An empty data chunk: DNC = 1, no transmit data, receive allowed.
     pub fn empty_chunk_header() -> TransmitHeader {
         TransmitHeader::new().with_dnc(true).with_correct_parity()
+    }
+}
+
+/// Test frames shared by the frame-transfer suites (`tests/frames.rs`, `tests/irq.rs`):
+/// broadcast, IEEE local experimental EtherType, payload derived from a sequence number.
+pub mod test_frame {
+    /// IEEE 802 local experimental EtherType.
+    pub const ETHERTYPE: u16 = 0x88B5;
+    pub const MAC_A: [u8; 6] = [0x02, 0, 0, 0, 0, 0x0A];
+    pub const MAC_B: [u8; 6] = [0x02, 0, 0, 0, 0, 0x0B];
+    /// Minimum Ethernet frame without FCS (the MAC appends it).
+    pub const MIN_LEN: usize = 60;
+    /// Maximum Ethernet frame without FCS.
+    pub const MAX_LEN: usize = 1514;
+
+    /// Fill `buf` with a broadcast test frame from `src`; the payload depends on `seq`.
+    pub fn build(buf: &mut [u8], src: [u8; 6], seq: u8) {
+        buf[0..6].fill(0xFF);
+        buf[6..12].copy_from_slice(&src);
+        buf[12..14].copy_from_slice(&ETHERTYPE.to_be_bytes());
+        for (i, b) in buf[14..].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(seq);
+        }
+    }
+
+    /// Does `got` start with the frame `build(len, src, seq)` would make? The receiving MAC passes
+    /// the 4-byte FCS up (seen on silicon 2026-11-11), and a frame under 60 bytes may also be
+    /// padded to 60 by the sender, so trailing bytes up to `max(len, 60) + 4` are allowed.
+    pub fn matches(got: &[u8], len: usize, src: [u8; 6], seq: u8) -> bool {
+        let mut want = [0u8; MAX_LEN];
+        build(&mut want[..len], src, seq);
+        if got.len() < len || got.len() > len.max(MIN_LEN) + 4 {
+            return false;
+        }
+        match got[..len]
+            .iter()
+            .zip(&want[..len])
+            .position(|(g, w)| g != w)
+        {
+            None => true,
+            Some(i) => {
+                defmt::warn!(
+                    "first mismatch at byte {=usize}: got {=u8:#04x}, want {=u8:#04x}",
+                    i,
+                    got[i],
+                    want[i]
+                );
+                false
+            }
+        }
     }
 }

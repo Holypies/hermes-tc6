@@ -34,6 +34,10 @@ harness = false
 name = "frames"
 harness = false
 
+[[test]]
+name = "irq"
+harness = false
+
 [dependencies]
 hermes-tc6 = { path = "../..", features = ["defmt"] }
 heapless = "0.9.3"
@@ -60,6 +64,7 @@ lto = "fat"
 debug = 2
 
 [dev-dependencies]
+critical-section = "1"
 embedded-test = { version = "0.7.3", features = ["defmt"] }
 # For the `phy::Device` trait the frame tests drive. Same minimal feature set as the library.
 smoltcp = { version = "0.13.1", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-udp"] }

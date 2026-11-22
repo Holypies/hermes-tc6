@@ -54,8 +54,9 @@ Open items are tracked as GitHub issues; the numbers are next to each item.
 ## Correctness / robustness
 
 - [ ] **`on_interrupt` ISR duration** (#13) with the blocking interface: up to
-      `MAX_INTERRUPT_STEPS` (64) chunks drained synchronously (~2 ms at 15 MHz SPI). Fine for
-      now; revisit if it bites a real app. Non-issue with a yielding DMA interface.
+      `MAX_CHUNKS_PER_CALL` (64) chunks drained synchronously (~2.3 ms at 15 MHz SPI), then
+      `Service::CallAgain`. Fine for now; revisit if it bites a real app. Non-issue with a
+      yielding DMA interface.
 
 ## Vendor / performance follow-ups
 

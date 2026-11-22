@@ -17,7 +17,7 @@ use panic_probe as _;
 
 use pico2_bringup as board;
 use pico2_bringup::hermes_tc6::registers::{addr, mms};
-use pico2_bringup::hermes_tc6::tc6_driver::Config;
+use pico2_bringup::hermes_tc6::tc6_driver::{Config, Service};
 use rp235x_hal as hal;
 
 #[hal::entry]
@@ -56,17 +56,21 @@ fn main() -> ! {
 
     let mut last_report = ctl.timer.get_counter();
     let mut irq_count: u32 = 0;
+    let mut call_again = false;
     loop {
-        if ctl.irq_asserted() {
+        let irq = ctl.irq_asserted();
+        if irq {
             irq_count = irq_count.wrapping_add(1);
-            if let Err(e) = hi.on_interrupt() {
-                error!("on_interrupt: {}", Debug2Format(&e));
-            }
         }
-        if board::take_tx_pending() {
-            if let Err(e) = hi.on_transmit_ready() {
-                error!("on_transmit_ready: {}", Debug2Format(&e));
-            }
+        // Service on IRQ_N, a queued transmit, or a previous `CallAgain`.
+        if irq | board::take_tx_pending() | call_again {
+            call_again = match hi.on_interrupt() {
+                Ok(s) => s == Service::CallAgain,
+                Err(e) => {
+                    error!("on_interrupt: {}", Debug2Format(&e));
+                    false
+                }
+            };
         }
         if hi.extended_status_pending() {
             match hi.service_extended_status(cfg.transfer_poll_limit) {

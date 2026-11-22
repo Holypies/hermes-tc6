@@ -24,6 +24,7 @@ mod device;
 
 pub use bring_up::{Config, ConfigError, PlcaConfig, TimestampSize, TxCreditThreshold};
 pub use control::{ControlError, ControlResult, RegisterError};
+pub use data_path::Service;
 use control::{ControlInFlight, DEFAULT_TRANSFER_POLL_LIMIT, PendingControl};
 pub use device::{TC6DriverRxToken, TC6DriverTxToken};
 
@@ -173,9 +174,11 @@ impl<const RX_N: usize, const TX_N: usize> Default for HermesStorage<RX_N, TX_N>
 }
 
 /// Implemented by the application to wake the high-priority side when the low-priority side has
-/// queued a frame to transmit (e.g. pend a software interrupt, or spawn an RTIC task that ends up
-/// calling `TC6HighPrio::on_transmit_ready`). Without this, a pure-transmit workload would never
-/// get serviced, since `on_interrupt` only fires on chip-initiated events.
+/// queued a frame to transmit. It is called from the low-priority context, so it should not
+/// service the chip itself: pend the interrupt (or spawn the RTIC task) that calls
+/// [`TC6HighPrio::on_interrupt`], which starts the transmit from idle. Without this, a
+/// pure-transmit workload would never get serviced, since the chip's IRQ_N only fires on
+/// chip-initiated events.
 pub trait TransmitSignal {
     fn signal(&mut self);
 }

@@ -21,7 +21,7 @@ fn transmit_token_builds_one_full_data_chunk() {
         });
     }
 
-    hi.on_transmit_ready().unwrap();
+    assert_eq!(hi.on_interrupt().unwrap(), Service::WaitForInterrupt);
 
     assert_eq!(hi.interface.chunks.len(), 1, "exactly one chunk sent");
     let c = hi.interface.last();
@@ -58,7 +58,7 @@ fn transmits_frame_shorter_than_one_block() {
         tok.consume(payload.len(), |buf| buf.copy_from_slice(&payload));
     }
 
-    hi.on_transmit_ready().unwrap();
+    assert_eq!(hi.on_interrupt().unwrap(), Service::WaitForInterrupt);
 
     assert_eq!(hi.interface.chunks.len(), 1, "exactly one chunk sent");
     let c = hi.interface.last();
@@ -81,7 +81,7 @@ fn transmit_completion_without_receive_data_returns_to_idle() {
         let tok = lo.transmit(Instant::ZERO).unwrap();
         tok.consume(64, |buf| buf.copy_from_slice(&ethernet_like(64)));
     }
-    hi.on_transmit_ready().unwrap();
+    assert_eq!(hi.on_interrupt().unwrap(), Service::WaitForInterrupt);
 
     // MAC-PHY says: transfer done, nothing to receive (DV = 0 footer).
     hi.interface.respond(
@@ -190,7 +190,7 @@ fn corrupt_footer_reissues_the_transmit_chunk() {
         let tok = lo.transmit(Instant::ZERO).expect("tx token");
         tok.consume(64, |b| b.copy_from_slice(&payload));
     }
-    hi.on_transmit_ready().unwrap();
+    assert_eq!(hi.on_interrupt().unwrap(), Service::WaitForInterrupt);
     assert_eq!(hi.interface.chunks.len(), 1);
 
     // footer with a broken parity bit (all-zero footer already fails odd parity)
@@ -236,7 +236,7 @@ fn corrupt_footer_on_continuation_block_restores_borrowed_bytes() {
     }
 
     // block 0 accepted
-    hi.on_transmit_ready().unwrap();
+    assert_eq!(hi.on_interrupt().unwrap(), Service::WaitForInterrupt);
     hi.interface.respond(
         &[],
         crate::tc6_footer::ReceiveFooter::new().with_correct_parity(),
@@ -428,7 +428,7 @@ fn rx_ring_full_defers_instead_of_panicking() {
         let tok = lo.transmit(Instant::ZERO).expect("tx token");
         tok.consume(64, |b| b.copy_from_slice(&ethernet_like(64)));
     }
-    hi.on_transmit_ready().unwrap();
+    assert_eq!(hi.on_interrupt().unwrap(), Service::WaitForInterrupt);
     assert_eq!(hi.interface.chunks.len(), 1);
     assert!(tc6_header::TransmitHeader::from_raw(hi.interface.last().header).norx());
 }
@@ -581,7 +581,7 @@ fn transmit_frame_is_sent_once_then_driver_stops_when_rca_zero() {
         let tok = lo.transmit(Instant::ZERO).unwrap();
         tok.consume(64, |buf| buf.copy_from_slice(&payload));
     }
-    hi.on_transmit_ready().unwrap();
+    assert_eq!(hi.on_interrupt().unwrap(), Service::WaitForInterrupt);
     assert_eq!(hi.interface.chunks.len(), 1);
     assert!(!hi.interface.chunks[0].joined);
 
@@ -590,7 +590,7 @@ fn transmit_frame_is_sent_once_then_driver_stops_when_rca_zero() {
         &[],
         crate::tc6_footer::ReceiveFooter::new().with_correct_parity(),
     );
-    hi.on_interrupt().unwrap();
+    assert_eq!(hi.on_interrupt().unwrap(), Service::WaitForInterrupt);
 
     assert!(
         hi.current_transmit_buffer.is_none(),
@@ -620,7 +620,7 @@ fn transmit_completion_with_rca_set_triggers_a_receive_poll() {
         let tok = lo.transmit(Instant::ZERO).unwrap();
         tok.consume(64, |buf| buf.copy_from_slice(&payload));
     }
-    hi.on_transmit_ready().unwrap();
+    assert_eq!(hi.on_interrupt().unwrap(), Service::WaitForInterrupt);
     assert_eq!(hi.interface.chunks.len(), 1);
 
     // the chip still has a receive chunk buffered (RCA = 1)
@@ -630,7 +630,7 @@ fn transmit_completion_with_rca_set_triggers_a_receive_poll() {
             .with_rca(1)
             .with_correct_parity(),
     );
-    hi.on_interrupt().unwrap();
+    assert_eq!(hi.on_interrupt().unwrap(), Service::WaitForInterrupt);
 
     assert!(hi.current_transmit_buffer.is_none(), "frame sent once");
     assert_eq!(
@@ -647,7 +647,7 @@ fn transmit_completion_with_rca_set_triggers_a_receive_poll() {
         &[],
         crate::tc6_footer::ReceiveFooter::new().with_correct_parity(),
     );
-    hi.on_interrupt().unwrap();
+    assert_eq!(hi.on_interrupt().unwrap(), Service::WaitForInterrupt);
     assert_eq!(
         hi.interface.chunks.len(),
         2,
@@ -677,7 +677,7 @@ fn transmits_frame_spanning_two_blocks_as_block_then_joined_chunk() {
     }
 
     // block 0
-    hi.on_transmit_ready().unwrap();
+    assert_eq!(hi.on_interrupt().unwrap(), Service::WaitForInterrupt);
     {
         let c0 = &hi.interface.chunks[0];
         assert!(!c0.joined);
@@ -752,7 +752,7 @@ fn transmits_frame_with_partial_final_block_sets_ebo() {
     }
 
     // block 0
-    hi.on_transmit_ready().unwrap();
+    assert_eq!(hi.on_interrupt().unwrap(), Service::WaitForInterrupt);
     hi.interface.respond(
         &[],
         crate::tc6_footer::ReceiveFooter::new().with_correct_parity(),
@@ -848,7 +848,7 @@ fn black_box_round_trip_via_on_interrupt_and_device_receive() {
 
     // pump the IRQ handler; each call issues/finishes at most one chunk then returns
     for _ in 0..16 {
-        hi.on_interrupt().unwrap();
+        assert_eq!(hi.on_interrupt().unwrap(), Service::WaitForInterrupt);
     }
 
     // collect the received frame through the public Device API

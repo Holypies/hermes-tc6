@@ -22,7 +22,7 @@ fn round_trip_transmit_through_fake_tc6() {
         tok.consume(payload.len(), |buf| buf.copy_from_slice(&payload));
     }
 
-    assert!(hi.on_transmit_ready().is_ok());
+    assert!(hi.on_interrupt().is_ok());
 
     // get interface to the underlying fake device
     let got = hi
@@ -43,8 +43,10 @@ fn round_trip_transmit_through_fake_tc6() {
 }
 
 /// A fully blocking interface (`transfer_complete` always `true`) whose footer forever
-/// reports `RCA` > 0 would drain without end; `on_interrupt` must bound itself at
-/// `MAX_INTERRUPT_STEPS` and return so the caller (and lower-priority work) is not starved.
+/// reports `RCA` > 0 would drain without end; `on_interrupt` must stop after exactly
+/// `MAX_CHUNKS_PER_CALL` chunks and return `CallAgain`, because the chip will not raise IRQ_N
+/// again for chunks it already reported (seen stalling on silicon, 2026-11-22). Calling again
+/// must pick up where it stopped.
 #[test]
 fn on_interrupt_is_bounded_when_the_footer_always_reports_more_chunks() {
     /// Always "done", always "31 more receive chunks available", never any frame data.
@@ -101,13 +103,12 @@ fn on_interrupt_is_bounded_when_the_footer_always_reports_more_chunks() {
     setup!(hi, _lo, AlwaysMoreRx::default(), NoopSignal);
     hi.sync_established = true; // data-path test: pretend configure() ran
 
-    hi.on_interrupt().expect("returns rather than hanging");
+    let first = hi.on_interrupt().expect("returns rather than hanging");
+    let cap = TC6HighPrio::<AlwaysMoreRx, RX_N, TX_N>::MAX_CHUNKS_PER_CALL;
+    assert_eq!(first, Service::CallAgain, "work is left, so the caller must be told");
+    assert_eq!(hi.interface.chunks_issued, cap, "exactly MAX_CHUNKS_PER_CALL chunks");
 
-    // 64 loop steps alternate issue-chunk / handle-completion -> ~half are chunks.
-    let cap = TC6HighPrio::<AlwaysMoreRx, RX_N, TX_N>::MAX_INTERRUPT_STEPS;
-    let issued = hi.interface.chunks_issued;
-    assert!(
-        issued > 0 && issued <= cap,
-        "bounded by the {cap}-step cap, got {issued}"
-    );
+    let second = hi.on_interrupt().unwrap();
+    assert_eq!(second, Service::CallAgain);
+    assert_eq!(hi.interface.chunks_issued, 2 * cap, "the second call continues draining");
 }

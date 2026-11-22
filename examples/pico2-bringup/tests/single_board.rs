@@ -220,7 +220,7 @@ mod tests {
         );
         let (mut hi, mut ctl) = configured(state, &Config::default());
         assert!(ctl.irq_asserted(), "IRQ_N released before any data chunk");
-        hi.on_interrupt().unwrap();
+        let _ = hi.on_interrupt().unwrap();
         assert!(
             ctl.wait_irq(false, 50),
             "IRQ_N still asserted after on_interrupt"
@@ -234,13 +234,13 @@ mod tests {
     fn hw_reset_under_driver_is_detected_and_recoverable(state: State) {
         let cfg = Config::default();
         let (mut hi, mut ctl) = configured(state, &cfg);
-        hi.on_interrupt().unwrap();
+        let _ = hi.on_interrupt().unwrap();
         assert!(ctl.wait_irq(false, 50));
 
         ctl.hw_reset();
         assert!(ctl.wait_irq(true, 50), "IRQ_N not asserted after reset");
         for _ in 0..10 {
-            hi.on_interrupt().unwrap();
+            let _ = hi.on_interrupt().unwrap();
             if !hi.is_configured() {
                 break;
             }
@@ -321,7 +321,7 @@ mod tests {
         let start = ctl.timer.get_counter();
         let mut calls = 0u32;
         let result = loop {
-            hi.on_interrupt().unwrap();
+            let _ = hi.on_interrupt().unwrap();
             calls += 1;
             if let Some(r) = hi.take_control_result() {
                 break r;

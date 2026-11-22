@@ -64,9 +64,11 @@ stream of minimum-size frames (on the order of ~1700 clock cycles per frame budg
 - `split()` / `split_configured()` take a `Tc6Interface`, a `&'s mut HermesStorage` and a
   `TransmitSignal`, and return the `(TC6HighPrio<'s, ..>, TC6LowPrio<'s, ..>)` pair. The halves
   borrow the storage for `'s`.
-- The high-priority side is driven by `on_interrupt()` (call it from the chip's IRQ line
-  *and* from SPI/DMA transfer-completion) and `on_transmit_ready()` (call it when
-  `TransmitSignal::signal()` fires, i.e. the low-prio side queued a frame).
+- The high-priority side is driven by `on_interrupt()`. Call it from the chip's IRQ line, from
+  SPI/DMA transfer-completion, and when `TransmitSignal::signal()` fires (the low-prio side
+  queued a frame; the signal should pend the context that calls `on_interrupt()`, not call it
+  directly). If it returns `Service::CallAgain` it stopped at `MAX_CHUNKS_PER_CALL` with work
+  left, and the chip will not interrupt again for that work: arrange another call.
 - Register access goes through the high-prio side, in one of two ways:
   - Blocking: `read_register()` / `write_register()` (and the multi-register
     `read_registers()` / `write_registers()`) run one control transaction to completion. They
@@ -124,7 +126,7 @@ impl TransmitSignal for Signal {
 let iface = EmbeddedHalImplementation::new(spi_device); // spi_device: embedded-hal SpiDevice, mode 0
 let (mut hi, mut lo) = tc6_driver::split_configured(iface, storage, Signal, &Config::default())?;
 
-// high-prio context:  hi.on_interrupt()?  /  hi.on_transmit_ready()?
+// high-prio context:  if hi.on_interrupt()? == Service::CallAgain { /* pend yourself again */ }
 // low-prio context:   run smoltcp against `lo` (impl smoltcp::phy::Device)
 ```
 
@@ -368,8 +370,7 @@ No peer node is needed for any of these. Ticked items are covered by `tests/sing
       Check that TX credits recover, there is no `TXBOE`, and the MAC statistics counters
       (MMS 1) move. Collision counters on the unterminated line are informative too.
 - [ ] **smoltcp on top**: hook `TC6LowPrio` into a smoltcp `Interface` and send periodic
-      UDP broadcasts / ARP. This exercises `phy::Device`, `TransmitSignal` and
-      `on_transmit_ready()`.
+      UDP broadcasts / ARP. This exercises `phy::Device` and `TransmitSignal`.
 
 **Timing and robustness** (logic analyzer on SCLK/CS_N/SDI/SDO/IRQ_N)
 
@@ -392,7 +393,7 @@ the minimum-size-frame throughput target, and interop with other stacks (e.g. Li
 | Path | What |
 | --- | --- |
 | `src/tc6_driver.rs` | The split driver's root: `TC6HighPrio` / `TC6LowPrio` structs, `split*`, shared types, re-exports. |
-| `src/tc6_driver/data_path.rs` | Data chunks in both directions: `on_interrupt`, `on_transmit_ready`, transmit/receive handling. |
+| `src/tc6_driver/data_path.rs` | Data chunks in both directions: `on_interrupt`, transmit/receive handling. |
 | `src/tc6_driver/control.rs` | Register access: `begin_register_*` / `take_control_result`, blocking `read_register` family, `RegisterError`. |
 | `src/tc6_driver/bring_up.rs` | `Config`, `configure`, `service_extended_status`. |
 | `src/tc6_driver/device.rs` | `smoltcp::phy::Device` for `TC6LowPrio` and its tokens. |
