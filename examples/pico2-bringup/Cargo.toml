@@ -71,4 +71,4 @@ debug = 2
 [dev-dependencies]
 embedded-test = { version = "0.7.3", features = ["defmt"] }
 # The `phy::Device` trait the frame tests drive, plus the sockets `tests/stack.rs` runs on top.
-smoltcp = { version = "0.13.1", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-udp", "socket-icmp", "socket-tcp", "auto-icmp-echo-reply"] }
+smoltcp = { version = "0.14", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-udp", "socket-icmp", "socket-tcp", "auto-icmp-echo-reply"] }
