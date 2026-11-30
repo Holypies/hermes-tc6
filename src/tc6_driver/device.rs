@@ -136,7 +136,8 @@ where
         let mut cap = DeviceCapabilities::default();
         cap.medium = smoltcp::phy::Medium::Ethernet;
         // smoltcp's MTU is the L2 frame size *including* the 14-byte Ethernet header but
-        // excluding the FCS (the MAC-PHY appends/strips the FCS itself, spec 7.3): 14 + 1500.
+        // excluding the FCS (the MAC-PHY appends it on transmit, spec 7.3): 14 + 1500. Receive
+        // FCS stripping is vendor configuration, see `ETHERNET_MTU`.
         cap.max_transmission_unit = ETHERNET_MTU;
         // How many frames smoltcp may hand us back-to-back before it must poll again. Small
         // frames pack much denser, but only worst-case frames are guaranteed: from any pointer

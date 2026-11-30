@@ -158,7 +158,7 @@ mod tests {
                 {
                     if f.len() != len {
                         info!(
-                            "  ({=usize} trailing bytes: FCS, plus padding if under 60)",
+                            "  ({=usize} bytes of padding up to 60)",
                             f.len() - len
                         );
                     }
@@ -200,7 +200,7 @@ mod tests {
                 {
                     if f.len() != len {
                         info!(
-                            "  ({=usize} trailing bytes: FCS, plus padding if under 60)",
+                            "  ({=usize} bytes of padding up to 60)",
                             f.len() - len
                         );
                     }

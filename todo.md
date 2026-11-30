@@ -11,8 +11,6 @@ Open items are tracked as GitHub issues; the numbers are next to each item.
 - [ ] **Finish hardware validation** (#14): IRQ-driven servicing, a full smoltcp stack between
       two boards, and enough traffic to wrap the rings. `configure()` and polled frame TX/RX
       already pass on silicon.
-- [ ] **Received frames include the 4-byte FCS** (#15), found on silicon; docs assume it is
-      stripped.
 - [ ] **Write a real non-blocking `Tc6Interface`** (#7) for the actual SPI + DMA peripheral. Only
       `EmbeddedHalImplementation` (fully blocking, `transfer_complete()` always `true`) exists
       today; `on_interrupt`'s yield / re-entry path is exercised only by `PollingFake`. This is
@@ -60,7 +58,7 @@ Open items are tracked as GitHub issues; the numbers are next to each item.
 
 ## Vendor / performance follow-ups
 
-- [ ] **`lan865x` module** behind a feature flag (#20): `enable_mac()`, rev-B init, FCS strip,
+- [ ] **`lan865x` module** behind a feature flag (#20): `enable_mac()` (incl. the FCS strip), rev-B init,
       MAC address.
 - [ ] **Measure TX chunk-padding overhead** on real traffic (#24) before considering an
       exact-length commit + scratch copy.
@@ -108,6 +106,12 @@ Tracked together in #23.
 
 ## Done
 
+- Receive FCS (#15): stripped by the LAN865x MAC via `MAC_NCFG` bit 17, set in the board crate's
+  `enable_mac()` (moves into the `lan865x` module, #20). Driver docs no longer claim the chip
+  strips it on its own.
+- IRQ-driven servicing on silicon (part of #14): `on_interrupt` returns `Service::CallAgain`
+  at `MAX_CHUNKS_PER_CALL`, `on_transmit_ready` removed, `ServiceSignal` wakes a driver starved
+  on a full receive ring.
 - TXC transmit-credit gating; RCA-driven `on_interrupt` drain loop with a step cap.
 - `configure()`: optional `SWRESET`, `RESETC` wait, `IDVER`/`STDCAP` gating, `CONFIG0` +
   `SYNC`, `IMASK0`, `STATUS0` clear, optional PLCA.

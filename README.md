@@ -215,9 +215,9 @@ on a twisted pair (42 to 1514 bytes, single and multi-chunk, three queued frames
 - `fake_tc6` is written from the same reading of the spec as the driver, so a shared
   misinterpretation is invisible to the tests. Silicon now covers bring-up and the polled data
   path; the interrupt-driven path and smoltcp on top are not tested on hardware yet.
-- **Received frames include the 4-byte FCS** on the LAN8651 as configured today, so smoltcp
-  gets 4 trailing bytes per frame. Either the MAC should be set to strip it or the driver should
-  trim it.
+- **Receive FCS stripping is vendor configuration.** The LAN8651 passes the 4-byte FCS up to
+  the host unless `MAC_NCFG` bit 17 is set; the driver hands frames to smoltcp as delivered, so
+  set it during bring-up (`examples/pico2-bringup`'s `enable_mac()` does).
 - **The LAN865x MAC has to be enabled** (`MAC_NCR` TXEN/RXEN, MMS 1) before frames move. The
   driver doesn't do this yet; `examples/pico2-bringup` has `enable_mac()` for now.
 - **No vendor-specific init for the LAN8650/1.** The driver only does the generic TC6
@@ -266,7 +266,8 @@ The two chips share power and are joined by a twisted pair, terminated at both e
 Status (2026-11-11): `two_board` passes 6/6 and `frames` 8/8 with both chips on the cable. Each
 chip reports PLCA inactive as a follower until the other starts as coordinator, then active, in
 both directions. Frames of 42, 60, 128, 129, 300 and 1514 bytes arrive intact and exactly once;
-the 42-byte frame arrives padded to 60, and every frame carries its FCS.
+the 42-byte frame arrives padded to 60. Every frame carried its FCS until 2026-11-30, when
+`enable_mac()` started setting `MAC_NCFG` bit 17; the suites now require exact lengths.
 
 ```sh
 cd examples/pico2-bringup

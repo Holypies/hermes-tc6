@@ -87,12 +87,15 @@ pub const CONTROL_MAX_REGS: usize = 8;
 /// 4-byte header + `n` data words + 4-byte trailing don't-care word (TC6 spec Figures 13/14).
 const CONTROL_BUF_LEN: usize = 4 * (CONTROL_MAX_REGS + 2);
 
-/// Ethernet L2 MTU reported to smoltcp: 14-byte header + 1500-byte payload, no FCS (the MAC-PHY
-/// appends/strips it, spec 7.3).
+/// Ethernet L2 MTU reported to smoltcp: 14-byte header + 1500-byte payload, no FCS. The MAC-PHY
+/// appends the FCS on transmit (spec 7.3). On receive, whether it strips the FCS is
+/// vendor-specific configuration the driver does not touch (spec 7.3: "implementation
+/// specific"); frames are handed to smoltcp exactly as the chip delivers them. The LAN865x
+/// passes the FCS up unless `MAC_NCFG` bit 17 is set.
 const ETHERNET_MTU: usize = 1514;
 
-/// Largest receive frame the buffers are sized for: 1514 + 4-byte FCS (received frames include
-/// it) + 4-byte 802.1Q VLAN tag. A longer frame from the wire is dropped, not a panic (see
+/// Largest receive frame the buffers are sized for: 1514 + 4-byte FCS (for a MAC-PHY configured to
+/// pass it up) + 4-byte 802.1Q VLAN tag. A longer frame from the wire is dropped, not a panic (see
 /// `handle_idle`).
 const MAX_RX_FRAME: usize = 1522;
 

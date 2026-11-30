@@ -428,7 +428,7 @@ mod tests {
                 while let Some((rx, _tx)) = l.lo_b.receive(Instant::ZERO) {
                     rx.consume(|f| {
                         got += 1;
-                        if matches(f, MIN_LEN, MAC_A, 0xEE) {
+                        if f.len() == MIN_LEN && matches(f, MIN_LEN, MAC_A, 0xEE) {
                             last_seen = true;
                         }
                     });

@@ -316,10 +316,15 @@ pub mod lan865x {
     pub const MAC_NCFG: u16 = 0x0001;
     /// Copy all frames (promiscuous).
     pub const NCFG_CAF: u32 = 1 << 4;
+    /// Discard the receive FCS: frames reach the host without their 4-byte FCS. Bit 17, as in the
+    /// Cadence GEM the LAN865x MAC resembles; confirmed on LAN8651 silicon (2026-11-30). With it
+    /// clear (the reset value) every received frame carries its FCS.
+    pub const NCFG_RFCS: u32 = 1 << 17;
 }
 
-/// Turn on the LAN865x MAC's transmitter and receiver (read-modify-write of `MAC_NCR`), and
-/// optionally promiscuous receive. Returns `(NCR, NCFG)` as read before the change.
+/// Turn on the LAN865x MAC's transmitter and receiver (read-modify-write of `MAC_NCR`), have it
+/// strip the receive FCS (`MAC_NCFG.RFCS`, smoltcp expects frames without it), and optionally
+/// enable promiscuous receive. Returns `(NCR, NCFG)` as read before the change.
 pub fn enable_mac<T: Tc6Interface>(
     hi: &mut Driver<T>,
     promiscuous: bool,
@@ -327,9 +332,11 @@ pub fn enable_mac<T: Tc6Interface>(
     use hermes_tc6::registers::mms;
     let ncr = hi.read_register(mms::MAC, lan865x::MAC_NCR)?;
     let ncfg = hi.read_register(mms::MAC, lan865x::MAC_NCFG)?;
+    let mut new_ncfg = ncfg | lan865x::NCFG_RFCS;
     if promiscuous {
-        hi.write_register(mms::MAC, lan865x::MAC_NCFG, ncfg | lan865x::NCFG_CAF)?;
+        new_ncfg |= lan865x::NCFG_CAF;
     }
+    hi.write_register(mms::MAC, lan865x::MAC_NCFG, new_ncfg)?;
     hi.write_register(
         mms::MAC,
         lan865x::MAC_NCR,
@@ -448,13 +455,18 @@ pub mod test_frame {
         }
     }
 
-    /// Does `got` start with the frame `build(len, src, seq)` would make? The receiving MAC passes
-    /// the 4-byte FCS up (seen on silicon 2026-11-11), and a frame under 60 bytes may also be
-    /// padded to 60 by the sender, so trailing bytes up to `max(len, 60) + 4` are allowed.
+    /// Is `got` the frame `build(len, src, seq)` would make? The sending MAC pads a frame under 60
+    /// bytes to 60, so `got` must be exactly `max(len, 60)` bytes. The receive FCS must be gone
+    /// ([`enable_mac`](crate::enable_mac) strips it): a frame with 4 extra bytes fails.
     pub fn matches(got: &[u8], len: usize, src: [u8; 6], seq: u8) -> bool {
         let mut want = [0u8; MAX_LEN];
         build(&mut want[..len], src, seq);
-        if got.len() < len || got.len() > len.max(MIN_LEN) + 4 {
+        if got.len() != len.max(MIN_LEN) {
+            defmt::warn!(
+                "length {=usize}, want {=usize} (4 extra = FCS not stripped)",
+                got.len(),
+                len.max(MIN_LEN)
+            );
             return false;
         }
         match got[..len]
