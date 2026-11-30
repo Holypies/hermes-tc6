@@ -11,7 +11,7 @@ pub enum Service {
     /// Nothing more to do until the next interrupt (chip IRQ, transfer completion) or
     /// transmit signal.
     WaitForInterrupt,
-    /// Stopped at [`TC6HighPrio::MAX_CHUNKS_PER_CALL`] with work left. The chip will **not**
+    /// Stopped at [`Config::chunks_per_call`] with work left. The chip will **not**
     /// raise another interrupt for it: call `on_interrupt` again soon.
     CallAgain,
 }
@@ -38,7 +38,7 @@ where
     /// in flight (`Ok(false)`), which is how a DMA/async interface hands control back between
     /// chunks; the completion interrupt re-enters here. A transfer that is already complete when
     /// polled (any blocking interface, or a DMA transfer that beat the CPU) keeps the loop going,
-    /// so at most [`Self::MAX_CHUNKS_PER_CALL`] chunks are completed per call to bound the time
+    /// so at most [`Config::chunks_per_call`] chunks are completed per call to bound the time
     /// spent in the interrupt.
     ///
     /// # The return value: call again, or wait
@@ -85,10 +85,10 @@ where
                         return Ok(Service::WaitForInterrupt);
                     }
                     chunks += 1;
-                    if chunks >= Self::MAX_CHUNKS_PER_CALL {
-                        debug!(
+                    if chunks >= self.chunks_per_call {
+                        trace!(
                             "tc6: on_interrupt completed {} chunks with work left - CallAgain",
-                            Self::MAX_CHUNKS_PER_CALL
+                            chunks
                         );
                         return Ok(Service::CallAgain);
                     }
@@ -96,14 +96,6 @@ where
             }
         }
     }
-
-    /// Most transfers (data chunks or control transactions) one [`on_interrupt`] call completes
-    /// before it returns [`Service::CallAgain`]. Only reachable when transfers complete as fast
-    /// as they are polled (a blocking interface, or DMA outrunning the CPU). At 15 MHz SPI, 64
-    /// chunks of 68 bytes take about 2.3 ms.
-    ///
-    /// [`on_interrupt`]: Self::on_interrupt
-    pub const MAX_CHUNKS_PER_CALL: u32 = 64;
 
     /// Whether [`on_interrupt`](Self::on_interrupt) should issue another data chunk rather than
     /// stop and wait for the next interrupt (TC6 spec Section 7.7): a queued control transaction
@@ -422,10 +414,12 @@ where
                     }
                 }
                 None => {
-                    // Ring full: this chunk goes out with NORX = 1 and inbound data is
-                    // dropped. Keep `extra_start_buffer` (if any) so the stashed frame start is
-                    // still prepended once a buffer frees up, rather than losing it here.
-                    warn!("tc6: rx ring full - sending NORX, dropping inbound data this chunk");
+                    // Ring full: this chunk goes out with NORX = 1, so the MAC-PHY keeps its
+                    // receive data buffered (spec 7.3.6) and nothing is lost here; the
+                    // `ServiceSignal` wakes us once the application frees space. Keep
+                    // `extra_start_buffer` (if any) so the stashed frame start is still prepended
+                    // once a buffer frees up, rather than losing it here.
+                    debug!("tc6: rx ring full - deferring receive (NORX)");
                 }
             }
         }

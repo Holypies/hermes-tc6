@@ -6,7 +6,7 @@ use embedded_hal::spi::SpiDevice;
 /// [`SpiDevice`]. [`transfer_complete`](crate::tc6_interface::Tc6Interface::transfer_complete)
 /// always returns `true` (each call runs the transfer synchronously), so `on_interrupt` never
 /// yields mid-burst: it drains until done or until
-/// [`MAX_CHUNKS_PER_CALL`](crate::tc6_driver::TC6HighPrio::MAX_CHUNKS_PER_CALL), and then returns
+/// [`Config::chunks_per_call`](crate::tc6_driver::Config::chunks_per_call), and then returns
 /// [`Service::CallAgain`](crate::tc6_driver::Service::CallAgain), which the caller must honour.
 ///
 /// The `SpiDevice` must be configured for **SPI mode 0** (CPOL = 0, CPHA = 0), **MSB first**.

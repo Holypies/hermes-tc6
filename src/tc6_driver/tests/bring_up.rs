@@ -221,6 +221,26 @@ fn split_configured_yields_a_ready_driver() {
 }
 
 #[test]
+fn configure_stores_chunks_per_call() {
+    let cfg = Config {
+        chunks_per_call: 8,
+        ..Config::default()
+    };
+    setup_configured!(hi, _lo, RegDouble::new(), NoopSignal, &cfg);
+    assert_eq!(hi.chunks_per_call, 8);
+}
+
+#[test]
+fn configure_treats_zero_chunks_per_call_as_one() {
+    let cfg = Config {
+        chunks_per_call: 0,
+        ..Config::default()
+    };
+    setup_configured!(hi, _lo, RegDouble::new(), NoopSignal, &cfg);
+    assert_eq!(hi.chunks_per_call, 1, "0 would never make progress, so it means 1");
+}
+
+#[test]
 fn configure_sets_up_plca_when_requested() {
     setup!(hi, _lo, RegDouble::new(), NoopSignal);
     let cfg = Config {

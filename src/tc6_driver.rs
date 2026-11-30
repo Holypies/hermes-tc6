@@ -78,6 +78,10 @@ enum TC6DriverState {
     WaitingForControlComplete,
 }
 
+/// Default for [`Config::chunks_per_call`]. At 15 MHz SPI, 64 chunks of 68 bytes take about
+/// 2.3 ms.
+pub const DEFAULT_CHUNKS_PER_CALL: u32 = 64;
+
 /// Largest number of consecutive registers one control transaction issued by this driver may
 /// touch. The TC6 `LEN` field allows up to 128; this is just the size of the driver's static
 /// scratch buffers (`4 * (CONTROL_MAX_REGS + 2)` bytes each for MOSI and MISO).
@@ -244,6 +248,9 @@ where
     extended_status_pending: bool,
     // `HermesStorage::rx_starved`: raised around every receive grant attempt in `handle_idle`.
     rx_starved: &'s AtomicBool,
+    // Most transfers one `on_interrupt` call completes before returning `CallAgain`:
+    // `Config::chunks_per_call` from the last `configure` (at least 1), or the default.
+    chunks_per_call: u32,
     // Poll budget for the blocking register functions: `Config::transfer_poll_limit` from the
     // last `configure`, or the default before that.
     transfer_poll_limit: u32,
@@ -330,6 +337,7 @@ where
             tx_credits: 0,
             extended_status_pending: false,
             rx_starved: &storage.rx_starved,
+            chunks_per_call: DEFAULT_CHUNKS_PER_CALL,
             transfer_poll_limit: DEFAULT_TRANSFER_POLL_LIMIT,
         },
         TC6LowPrio {
