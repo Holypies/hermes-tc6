@@ -187,8 +187,20 @@ impl<const RX_N: usize, const TX_N: usize> Default for HermesStorage<RX_N, TX_N>
 }
 
 /// Implemented by the application so the low-priority side can ask for the high-priority side
-/// to run. It is called from the low-priority context, so it should not service the chip
-/// itself: pend the interrupt (or spawn the RTIC task) that calls [`TC6HighPrio::on_interrupt`].
+/// to run, i.e. for [`TC6HighPrio::on_interrupt`] to be called soon.
+///
+/// The usual implementation pends the interrupt (or spawns the RTIC task) that calls
+/// `on_interrupt`, which keeps the SPI work in that context. Calling `on_interrupt` directly
+/// from `signal` is also correct, provided that:
+/// - `signal` has exclusive access to the [`TC6HighPrio`] for the call, e.g. by locking it so
+///   the high-priority context cannot preempt (an RTIC resource lock raises the priority to
+///   the resource's ceiling; a `critical_section::Mutex` masks interrupts). Note that `signal`
+///   only gets `&self`, so the lock has to be reachable from the signal value itself, which
+///   rules out an RTIC `Shared` resource (only available through a task's context).
+/// - it acts on [`Service::CallAgain`].
+///
+/// The cost is that the chunks then run inside smoltcp's poll, on the low-priority caller's
+/// time: up to [`Config::chunks_per_call`] of them with a blocking interface.
 ///
 /// The low-priority side signals when:
 /// - a frame has been queued for transmit (every time). The chip's IRQ_N only fires on
