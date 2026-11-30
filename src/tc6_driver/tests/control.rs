@@ -172,12 +172,12 @@ fn register_read_completes_through_on_interrupt() {
     hi.begin_register_read(0, 0x0002, 1).expect("accepted");
 
     // transfer not done yet -> loop takes its `transfer_complete() == false` exit
-    hi.on_interrupt().unwrap();
+    assert_eq!(hi.on_interrupt().unwrap(), Service::WaitForInterrupt);
     assert!(hi.take_control_result().is_none());
     assert!(hi.control_busy());
 
     hi.interface.respond_control_read(&[0x0000_00A5]);
-    hi.on_interrupt().unwrap();
+    assert_eq!(hi.on_interrupt().unwrap(), Service::WaitForInterrupt);
 
     let res = hi.take_control_result().expect("result after completion");
     assert_eq!(res.values(), &[0x0000_00A5]);
@@ -208,7 +208,7 @@ fn pending_control_is_serviced_before_data() {
     let _ = hi.take_control_result();
 
     // now the transmit frame goes out
-    hi.on_transmit_ready().unwrap();
+    assert_eq!(hi.on_interrupt().unwrap(), Service::WaitForInterrupt);
     assert_eq!(hi.interface.chunks.len(), 1);
     assert!(tc6_header::TransmitHeader::from_raw(hi.interface.chunks[0].header).dv());
 }
@@ -293,7 +293,7 @@ fn blocking_access_is_busy_while_a_data_chunk_is_in_flight() {
     lo.transmit(Instant::ZERO)
         .expect("tx token")
         .consume(payload.len(), |buf| buf.copy_from_slice(&payload));
-    hi.on_transmit_ready().unwrap();
+    assert_eq!(hi.on_interrupt().unwrap(), Service::WaitForInterrupt);
     assert!(matches!(
         hi.driver_state,
         TC6DriverState::WaitingForTransmitComplete

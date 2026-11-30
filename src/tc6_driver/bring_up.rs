@@ -125,6 +125,17 @@ pub struct Config {
     pub transfer_poll_limit: u32,
     /// Max `STATUS0` re-reads waiting for `RESETC` before [`ConfigError::ResetNotComplete`].
     pub reset_poll_limit: u32,
+    /// Most transfers (data chunks or control transactions) one
+    /// [`on_interrupt`](TC6HighPrio::on_interrupt) call completes before it returns
+    /// [`Service::CallAgain`]. Only reached when transfers complete as fast as they are polled (a
+    /// blocking interface, or DMA outrunning the CPU). 0 is treated as 1.
+    ///
+    /// It bounds how long one call keeps the CPU. When one CPU services **several** MAC-PHYs
+    /// from one context (a multi-port device), it also bounds how long the others go unserviced:
+    /// keep it well under the other chips' receive buffers in chunks (about 48 on the LAN8651)
+    /// or they overflow (`STATUS0.RXBOE`) while this one drains. Seen on silicon with two chips
+    /// on one RP2350: 64 lost frames under sustained load, 8 lost none.
+    pub chunks_per_call: u32,
 }
 
 impl Default for Config {
@@ -139,6 +150,7 @@ impl Default for Config {
             software_reset: true,
             transfer_poll_limit: DEFAULT_TRANSFER_POLL_LIMIT,
             reset_poll_limit: 64,
+            chunks_per_call: DEFAULT_CHUNKS_PER_CALL,
         }
     }
 }
@@ -306,6 +318,7 @@ where
             return Err(ConfigError::Busy);
         }
         self.transfer_poll_limit = cfg.transfer_poll_limit;
+        self.chunks_per_call = cfg.chunks_per_call.max(1);
 
         // 0. software reset. SYNC only clears on a reset, so without this an MCU-only reboot
         //    (PHY still configured, RESETC already clear) would never satisfy step 1. The reset

@@ -24,7 +24,7 @@ fn setup() {
 #[cfg(test)]
 #[embedded_test::tests]
 mod tests {
-    use defmt::{Debug2Format, assert_eq, info, warn};
+    use defmt::{Debug2Format, assert_eq, info};
     use embedded_hal::digital::{InputPin, OutputPin};
     use pico2_bringup::hermes_tc6::registers::{addr, mms};
     use pico2_bringup::hermes_tc6::tc6_driver::Config;
@@ -33,14 +33,7 @@ mod tests {
     use smoltcp::phy::{Device, RxToken, TxToken};
     use smoltcp::time::Instant;
 
-    /// IEEE 802 local experimental EtherType.
-    const ETHERTYPE: u16 = 0x88B5;
-    const MAC_A: [u8; 6] = [0x02, 0, 0, 0, 0, 0x0A];
-    const MAC_B: [u8; 6] = [0x02, 0, 0, 0, 0, 0x0B];
-    /// Minimum Ethernet frame without FCS (the MAC appends it).
-    const MIN_LEN: usize = 60;
-    /// Maximum Ethernet frame without FCS.
-    const MAX_LEN: usize = 1514;
+    use board::test_frame::{MAC_A, MAC_B, MAX_LEN, MIN_LEN, build, matches};
     /// How long each test keeps polling. Long enough to see a duplicate if a frame is re-sent.
     const RUN_MS: u64 = 200;
 
@@ -87,17 +80,7 @@ mod tests {
         );
         let both = lan865x::NCR_TXEN | lan865x::NCR_RXEN;
         assert_eq!(ncr_now & both, both, "MAC TX/RX enable did not stick");
-        hi.on_interrupt().unwrap();
-    }
-
-    /// Fill `buf` with a broadcast test frame from `src`; the payload depends on `seq`.
-    fn build(buf: &mut [u8], src: [u8; 6], seq: u8) {
-        buf[0..6].fill(0xFF);
-        buf[6..12].copy_from_slice(&src);
-        buf[12..14].copy_from_slice(&ETHERTYPE.to_be_bytes());
-        for (i, b) in buf[14..].iter_mut().enumerate() {
-            *b = (i as u8).wrapping_mul(7).wrapping_add(seq);
-        }
+        let _ = hi.on_interrupt().unwrap();
     }
 
     fn send(lo: &mut Lo, len: usize, src: [u8; 6], seq: u8) {
@@ -105,31 +88,6 @@ mod tests {
             .transmit(Instant::ZERO)
             .expect("transmit() returned None");
         token.consume(len, |buf| build(buf, src, seq));
-    }
-
-    /// Does `got` start with the frame `build(len, src, seq)` would make? The receiving MAC passes
-    /// the 4-byte FCS up (seen on silicon 2026-11-11), and a frame under 60 bytes may also be
-    /// padded to 60 by the sender, so trailing bytes up to `max(len, 60) + 4` are allowed.
-    fn matches(got: &[u8], len: usize, src: [u8; 6], seq: u8) -> bool {
-        let mut want = [0u8; MAX_LEN];
-        build(&mut want[..len], src, seq);
-        if got.len() < len || got.len() > len.max(MIN_LEN) + 4 {
-            return false;
-        }
-        match got[..len]
-            .iter()
-            .zip(&want[..len])
-            .position(|(g, w)| g != w)
-        {
-            None => true,
-            Some(i) => {
-                warn!(
-                    "first mismatch at byte {=usize}: got {=u8:#04x}, want {=u8:#04x}",
-                    i, got[i], want[i]
-                );
-                false
-            }
-        }
     }
 
     /// Poll both drivers for `RUN_MS`, handing every frame the receiver delivers to `on_frame`.
@@ -152,12 +110,12 @@ mod tests {
         let start = timer.get_counter();
         let mut irq_seen = false;
         while (timer.get_counter() - start).to_millis() < RUN_MS {
-            if tx_pending() {
-                tx_hi.on_transmit_ready().unwrap();
-            }
-            tx_hi.on_interrupt().unwrap();
+            // Polled every iteration, so a `CallAgain` is honoured on the next pass and a
+            // pending transmit is started either way.
+            let _ = tx_pending();
+            let _ = tx_hi.on_interrupt().unwrap();
             irq_seen |= rx_ctl.irq_asserted();
-            rx_hi.on_interrupt().unwrap();
+            let _ = rx_hi.on_interrupt().unwrap();
             while let Some((rx, _tx)) = rx_lo.receive(Instant::ZERO) {
                 rx.consume(|f| on_frame(f));
             }
@@ -200,7 +158,7 @@ mod tests {
                 {
                     if f.len() != len {
                         info!(
-                            "  ({=usize} trailing bytes: FCS, plus padding if under 60)",
+                            "  ({=usize} bytes of padding up to 60)",
                             f.len() - len
                         );
                     }
@@ -242,7 +200,7 @@ mod tests {
                 {
                     if f.len() != len {
                         info!(
-                            "  ({=usize} trailing bytes: FCS, plus padding if under 60)",
+                            "  ({=usize} bytes of padding up to 60)",
                             f.len() - len
                         );
                     }

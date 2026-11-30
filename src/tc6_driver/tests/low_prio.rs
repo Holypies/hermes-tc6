@@ -107,23 +107,23 @@ fn dropped_tx_token_commits_nothing() {
 #[test]
 fn tx_token_signals_high_prio_once_the_frame_is_written() {
     setup!(_hi, lo, SpyInterface::default(), CountingSignal::default());
-    assert_eq!(lo.transmit_signal.count, 0);
+    assert_eq!(lo.signal.count(), 0);
 
     // a token handed out but dropped unconsumed must not signal
     lo.transmit(Instant::ZERO).expect("tx token");
-    assert_eq!(lo.transmit_signal.count, 0);
+    assert_eq!(lo.signal.count(), 0);
 
     {
         let tok = lo.transmit(Instant::ZERO).expect("tx token");
         tok.consume(64, |b| b.copy_from_slice(&ethernet_like(64)));
     }
-    assert_eq!(lo.transmit_signal.count, 1, "woken once, after enqueue");
+    assert_eq!(lo.signal.count(), 1, "woken once, after enqueue");
 
     {
         let tok = lo.transmit(Instant::ZERO).expect("tx token");
         tok.consume(64, |b| b.copy_from_slice(&ethernet_like(64)));
     }
-    assert_eq!(lo.transmit_signal.count, 2, "once per queued frame");
+    assert_eq!(lo.signal.count(), 2, "once per queued frame");
 }
 
 #[test]
@@ -136,7 +136,7 @@ fn receive_paired_tx_token_also_signals() {
         rx.consume(|_| {});
         tx.consume(64, |b| b.copy_from_slice(&ethernet_like(64)));
     }
-    assert_eq!(lo.transmit_signal.count, 1);
+    assert_eq!(lo.signal.count(), 1);
 }
 
 /// The chunk padding committed after a transmit frame is zeroed, so stale ring bytes never

@@ -15,6 +15,7 @@ use bbqueue::traits::coordination::cas::AtomicCoord;
 use bbqueue::traits::notifier::polling::Polling;
 use bbqueue::traits::storage::Inline;
 use embedded_dma::{ReadBuffer, WriteBuffer};
+use core::sync::atomic::{AtomicBool, Ordering, fence};
 use smoltcp::phy::DeviceCapabilities;
 
 mod bring_up;
@@ -24,6 +25,7 @@ mod device;
 
 pub use bring_up::{Config, ConfigError, PlcaConfig, TimestampSize, TxCreditThreshold};
 pub use control::{ControlError, ControlResult, RegisterError};
+pub use data_path::Service;
 use control::{ControlInFlight, DEFAULT_TRANSFER_POLL_LIMIT, PendingControl};
 pub use device::{TC6DriverRxToken, TC6DriverTxToken};
 
@@ -76,6 +78,10 @@ enum TC6DriverState {
     WaitingForControlComplete,
 }
 
+/// Default for [`Config::chunks_per_call`]. At 15 MHz SPI, 64 chunks of 68 bytes take about
+/// 2.3 ms.
+pub const DEFAULT_CHUNKS_PER_CALL: u32 = 64;
+
 /// Largest number of consecutive registers one control transaction issued by this driver may
 /// touch. The TC6 `LEN` field allows up to 128; this is just the size of the driver's static
 /// scratch buffers (`4 * (CONTROL_MAX_REGS + 2)` bytes each for MOSI and MISO).
@@ -85,12 +91,15 @@ pub const CONTROL_MAX_REGS: usize = 8;
 /// 4-byte header + `n` data words + 4-byte trailing don't-care word (TC6 spec Figures 13/14).
 const CONTROL_BUF_LEN: usize = 4 * (CONTROL_MAX_REGS + 2);
 
-/// Ethernet L2 MTU reported to smoltcp: 14-byte header + 1500-byte payload, no FCS (the MAC-PHY
-/// appends/strips it, spec 7.3).
+/// Ethernet L2 MTU reported to smoltcp: 14-byte header + 1500-byte payload, no FCS. The MAC-PHY
+/// appends the FCS on transmit (spec 7.3). On receive, whether it strips the FCS is
+/// vendor-specific configuration the driver does not touch (spec 7.3: "implementation
+/// specific"); frames are handed to smoltcp exactly as the chip delivers them. The LAN865x
+/// passes the FCS up unless `MAC_NCFG` bit 17 is set.
 const ETHERNET_MTU: usize = 1514;
 
-/// Largest receive frame the buffers are sized for: 1514 + 4-byte FCS (received frames include
-/// it) + 4-byte 802.1Q VLAN tag. A longer frame from the wire is dropped, not a panic (see
+/// Largest receive frame the buffers are sized for: 1514 + 4-byte FCS (for a MAC-PHY configured to
+/// pass it up) + 4-byte 802.1Q VLAN tag. A longer frame from the wire is dropped, not a panic (see
 /// `handle_idle`).
 const MAX_RX_FRAME: usize = 1522;
 
@@ -155,6 +164,10 @@ pub const MIN_TX_RING: usize = 2 * TX_RECORD_MAX + 1;
 pub struct HermesStorage<const RX_N: usize, const TX_N: usize> {
     rx: Ring<RX_N>,
     tx: Ring<TX_N>,
+    /// Set by the high-prio side while it is trying to get a receive grant, cleared once it has
+    /// one. If the low-prio side finds it set after releasing a received frame, the high-prio
+    /// side may be stalled on a full receive ring, so it fires the [`ServiceSignal`].
+    rx_starved: AtomicBool,
 }
 
 impl<const RX_N: usize, const TX_N: usize> HermesStorage<RX_N, TX_N> {
@@ -162,6 +175,7 @@ impl<const RX_N: usize, const TX_N: usize> HermesStorage<RX_N, TX_N> {
         Self {
             rx: Ring::new(),
             tx: Ring::new(),
+            rx_starved: AtomicBool::new(false),
         }
     }
 }
@@ -172,12 +186,33 @@ impl<const RX_N: usize, const TX_N: usize> Default for HermesStorage<RX_N, TX_N>
     }
 }
 
-/// Implemented by the application to wake the high-priority side when the low-priority side has
-/// queued a frame to transmit (e.g. pend a software interrupt, or spawn an RTIC task that ends up
-/// calling `TC6HighPrio::on_transmit_ready`). Without this, a pure-transmit workload would never
-/// get serviced, since `on_interrupt` only fires on chip-initiated events.
-pub trait TransmitSignal {
-    fn signal(&mut self);
+/// Implemented by the application so the low-priority side can ask for the high-priority side
+/// to run, i.e. for [`TC6HighPrio::on_interrupt`] to be called soon.
+///
+/// The usual implementation pends the interrupt (or spawns the RTIC task) that calls
+/// `on_interrupt`, which keeps the SPI work in that context. Calling `on_interrupt` directly
+/// from `signal` is also correct, provided that:
+/// - `signal` has exclusive access to the [`TC6HighPrio`] for the call, e.g. by locking it so
+///   the high-priority context cannot preempt (an RTIC resource lock raises the priority to
+///   the resource's ceiling; a `critical_section::Mutex` masks interrupts). Note that `signal`
+///   only gets `&self`, so the lock has to be reachable from the signal value itself, which
+///   rules out an RTIC `Shared` resource (only available through a task's context).
+/// - it acts on [`Service::CallAgain`].
+///
+/// The cost is that the chunks then run inside smoltcp's poll, on the low-priority caller's
+/// time: up to [`Config::chunks_per_call`] of them with a blocking interface.
+///
+/// The low-priority side signals when:
+/// - a frame has been queued for transmit (every time). The chip's IRQ_N only fires on
+///   chip-initiated events, so without this a pure-transmit workload would never be serviced.
+/// - a received frame was released while the high-priority side was stalled on a full receive
+///   ring (only then). The chip will not raise IRQ_N for data it already reported, so without
+///   this the receive path would stay stuck after the application drains the ring.
+///
+/// `signal` takes `&self` because the receive and transmit tokens smoltcp holds at the same
+/// time both need it; pending an interrupt or setting an atomic flag needs no `&mut` anyway.
+pub trait ServiceSignal {
+    fn signal(&self);
 }
 
 /// Owned by the high-priority context (e.g. the TC6 IRQ task): services the chip over SPI.
@@ -223,6 +258,11 @@ where
     // unmasked, spec Section 7.3.7 / 7.7). Cleared by `service_extended_status`, which reads
     // STATUS0 and write-1-to-clears it, and by `configure`.
     extended_status_pending: bool,
+    // `HermesStorage::rx_starved`: raised around every receive grant attempt in `handle_idle`.
+    rx_starved: &'s AtomicBool,
+    // Most transfers one `on_interrupt` call completes before returning `CallAgain`:
+    // `Config::chunks_per_call` from the last `configure` (at least 1), or the default.
+    chunks_per_call: u32,
     // Poll budget for the blocking register functions: `Config::transfer_poll_limit` from the
     // last `configure`, or the default before that.
     transfer_poll_limit: u32,
@@ -231,11 +271,12 @@ where
 /// Owned by the low-priority context (e.g. `idle`): implements `smoltcp::phy::Device`.
 pub struct TC6LowPrio<'s, S, const RX_N: usize, const TX_N: usize>
 where
-    S: TransmitSignal,
+    S: ServiceSignal,
 {
     rx_consumer: RingConsumer<'s, RX_N>,
     tx_producer: RingProducer<'s, TX_N>,
-    transmit_signal: S, // poked whenever a frame is committed to `tx_producer`
+    signal: S, // see `ServiceSignal` for when it is poked
+    rx_starved: &'s AtomicBool, // `HermesStorage::rx_starved`
 }
 
 /// Splits the driver into its high-priority (IRQ) and low-priority (smoltcp) halves.
@@ -250,14 +291,14 @@ where
 pub fn split<'s, T, S, const RX_N: usize, const TX_N: usize>(
     interface: T,
     storage: &'s mut HermesStorage<RX_N, TX_N>,
-    transmit_signal: S,
+    signal: S,
 ) -> (
     TC6HighPrio<'s, T, RX_N, TX_N>,
     TC6LowPrio<'s, S, RX_N, TX_N>,
 )
 where
     T: Tc6Interface,
-    S: TransmitSignal,
+    S: ServiceSignal,
 {
     // Post-monomorphization checks: too-small rings would only surface at runtime, as grants
     // that can never succeed.
@@ -307,12 +348,15 @@ where
             rx_chunks_available: 0,
             tx_credits: 0,
             extended_status_pending: false,
+            rx_starved: &storage.rx_starved,
+            chunks_per_call: DEFAULT_CHUNKS_PER_CALL,
             transfer_poll_limit: DEFAULT_TRANSFER_POLL_LIMIT,
         },
         TC6LowPrio {
             rx_consumer,
             tx_producer,
-            transmit_signal,
+            signal,
+            rx_starved: &storage.rx_starved,
         },
     )
 }
@@ -324,7 +368,7 @@ where
 pub fn split_configured<'s, T, S, const RX_N: usize, const TX_N: usize>(
     interface: T,
     storage: &'s mut HermesStorage<RX_N, TX_N>,
-    transmit_signal: S,
+    signal: S,
     config: &Config,
 ) -> Result<
     (
@@ -335,9 +379,9 @@ pub fn split_configured<'s, T, S, const RX_N: usize, const TX_N: usize>(
 >
 where
     T: Tc6Interface,
-    S: TransmitSignal,
+    S: ServiceSignal,
 {
-    let (mut hi, lo) = split(interface, storage, transmit_signal);
+    let (mut hi, lo) = split(interface, storage, signal);
     hi.configure(config)?;
     Ok((hi, lo))
 }

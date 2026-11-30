@@ -120,7 +120,7 @@ mod tests {
         if let Err(e) = hi_b.configure(&Config::default()) {
             defmt::panic!("chip B configure() failed: {}", Debug2Format(&e));
         }
-        hi_b.on_interrupt().unwrap();
+        let _ = hi_b.on_interrupt().unwrap();
         assert!(
             b.ctl_b.wait_irq(false, 50),
             "GPIO6 still low after servicing chip B"
@@ -134,7 +134,7 @@ mod tests {
         if let Err(e) = hi_a.configure(&Config::default()) {
             defmt::panic!("chip A configure() failed: {}", Debug2Format(&e));
         }
-        hi_a.on_interrupt().unwrap();
+        let _ = hi_a.on_interrupt().unwrap();
         assert!(
             b.ctl_a.wait_irq(false, 50),
             "GPIO14 still low after servicing chip A"

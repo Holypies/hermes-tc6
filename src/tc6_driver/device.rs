@@ -6,21 +6,55 @@ use super::*;
 /// is consumed *or dropped*. bbqueue keeps a read grant's frame in the ring if the grant is
 /// dropped without `release()`, so without the `Drop` impl a token smoltcp discards unconsumed
 /// would deliver the same frame again.
-pub struct TC6DriverRxToken<'s, const RX_N: usize> {
+///
+/// Releasing the frame fires the [`ServiceSignal`] if the high-prio side was stalled on a full
+/// receive ring (see [`HermesStorage`]'s `rx_starved`).
+pub struct TC6DriverRxToken<'a, 's, S, const RX_N: usize>
+where
+    S: ServiceSignal,
+{
     frame: Option<FrameBuffer<RingGrantR<'s, RX_N>>>,
+    signal: &'a S,
+    rx_starved: &'s AtomicBool,
 }
 
-impl<const RX_N: usize> smoltcp::phy::RxToken for TC6DriverRxToken<'_, RX_N> {
+impl<S, const RX_N: usize> TC6DriverRxToken<'_, '_, S, RX_N>
+where
+    S: ServiceSignal,
+{
+    /// Give the frame's ring space back, then wake the high-prio side if it was waiting for
+    /// exactly that.
+    fn release(&mut self) {
+        let Some(frame) = self.frame.take() else {
+            return;
+        };
+        frame.into_grant().release();
+        // Pairs with the fence in `handle_idle`: each side writes its own location (ring read
+        // pointer here, `rx_starved` there) and then reads the other's. Without SeqCst fences on
+        // both sides each could read the other's old value - the high side seeing a full ring
+        // and this side seeing the flag clear - and the wakeup would be lost.
+        fence(Ordering::SeqCst);
+        if self.rx_starved.swap(false, Ordering::Relaxed) {
+            trace!("tc6: receive ring space freed while the high-prio side was starved - signal");
+            self.signal.signal();
+        }
+    }
+}
+
+impl<S, const RX_N: usize> smoltcp::phy::RxToken for TC6DriverRxToken<'_, '_, S, RX_N>
+where
+    S: ServiceSignal,
+{
     fn consume<R, F>(mut self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
     {
         let frame = self
             .frame
-            .take()
+            .as_ref()
             .expect("rx token holds a frame until consumed");
         let r = f(frame.as_slice());
-        frame.into_grant().release();
+        self.release();
         r
     }
 
@@ -29,11 +63,12 @@ impl<const RX_N: usize> smoltcp::phy::RxToken for TC6DriverRxToken<'_, RX_N> {
     }
 }
 
-impl<const RX_N: usize> Drop for TC6DriverRxToken<'_, RX_N> {
+impl<S, const RX_N: usize> Drop for TC6DriverRxToken<'_, '_, S, RX_N>
+where
+    S: ServiceSignal,
+{
     fn drop(&mut self) {
-        if let Some(frame) = self.frame.take() {
-            frame.into_grant().release();
-        }
+        self.release();
     }
 }
 
@@ -42,13 +77,13 @@ impl<const RX_N: usize> Drop for TC6DriverRxToken<'_, RX_N> {
 pub struct TC6DriverTxToken<'a, 's, S, const TX_N: usize> {
     grant: RingGrantW<'s, TX_N>,
     // poked once the frame has been committed, so the high-prio side wakes up and pushes it
-    // over SPI (see `TransmitSignal`)
-    signal: &'a mut S,
+    // over SPI (see `ServiceSignal`)
+    signal: &'a S,
 }
 
 impl<S, const TX_N: usize> smoltcp::phy::TxToken for TC6DriverTxToken<'_, '_, S, TX_N>
 where
-    S: TransmitSignal,
+    S: ServiceSignal,
 {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
@@ -86,10 +121,10 @@ where
 impl<'s, S, const RX_N: usize, const TX_N: usize> smoltcp::phy::Device
     for TC6LowPrio<'s, S, RX_N, TX_N>
 where
-    S: TransmitSignal,
+    S: ServiceSignal,
 {
     type RxToken<'a>
-        = TC6DriverRxToken<'s, RX_N>
+        = TC6DriverRxToken<'a, 's, S, RX_N>
     where
         Self: 'a;
     type TxToken<'a>
@@ -101,7 +136,8 @@ where
         let mut cap = DeviceCapabilities::default();
         cap.medium = smoltcp::phy::Medium::Ethernet;
         // smoltcp's MTU is the L2 frame size *including* the 14-byte Ethernet header but
-        // excluding the FCS (the MAC-PHY appends/strips the FCS itself, spec 7.3): 14 + 1500.
+        // excluding the FCS (the MAC-PHY appends it on transmit, spec 7.3): 14 + 1500. Receive
+        // FCS stripping is vendor configuration, see `ETHERNET_MTU`.
         cap.max_transmission_unit = ETHERNET_MTU;
         // How many frames smoltcp may hand us back-to-back before it must poll again. Small
         // frames pack much denser, but only worst-case frames are guaranteed: from any pointer
@@ -126,10 +162,12 @@ where
 
         let rx_token = TC6DriverRxToken {
             frame: Some(FrameBuffer::from_record(rx_frame)),
+            signal: &self.signal,
+            rx_starved: self.rx_starved,
         };
         let tx_token = TC6DriverTxToken {
             grant,
-            signal: &mut self.transmit_signal,
+            signal: &self.signal,
         };
         Some((rx_token, tx_token))
     }
@@ -141,7 +179,7 @@ where
         };
         Some(TC6DriverTxToken {
             grant,
-            signal: &mut self.transmit_signal,
+            signal: &self.signal,
         })
     }
 }

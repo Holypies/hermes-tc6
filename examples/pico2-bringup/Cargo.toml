@@ -34,6 +34,14 @@ harness = false
 name = "frames"
 harness = false
 
+[[test]]
+name = "irq"
+harness = false
+
+[[test]]
+name = "stack"
+harness = false
+
 [dependencies]
 hermes-tc6 = { path = "../..", features = ["defmt"] }
 heapless = "0.9.3"
@@ -43,6 +51,7 @@ cortex-m-rt = "0.7"
 rp235x-hal = { version = "0.4.0", features = ["rt", "critical-section-impl", "defmt"] }
 embedded-hal = "1.0.0"
 embedded-hal-bus = "0.3.0"
+critical-section = "1"
 
 defmt = "1"
 defmt-rtt = "1"
@@ -61,5 +70,5 @@ debug = 2
 
 [dev-dependencies]
 embedded-test = { version = "0.7.3", features = ["defmt"] }
-# For the `phy::Device` trait the frame tests drive. Same minimal feature set as the library.
-smoltcp = { version = "0.13.1", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-udp"] }
+# The `phy::Device` trait the frame tests drive, plus the sockets `tests/stack.rs` runs on top.
+smoltcp = { version = "0.13.1", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-udp", "socket-icmp", "socket-tcp", "auto-icmp-echo-reply"] }

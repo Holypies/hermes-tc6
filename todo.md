@@ -1,18 +1,14 @@
 # hermes-tc6 — TODO
 
-Status: protocol logic is unit-tested against `fake_tc6` + hand-rolled interface spies, and
-the polled data path runs on silicon (Pico 2 + LAN8651: `single_board`, `two_board`, `frames`).
+Status: protocol logic is unit-tested against `fake_tc6` + hand-rolled interface spies, and the
+data path runs on silicon, polled and interrupt-driven, with smoltcp on top (Pico 2 + LAN8651:
+`single_board`, `two_board`, `frames`, `irq`, `stack`).
 Open items are tracked as GitHub issues; the numbers are next to each item.
 
 ---
 
 ## Blocking real-hardware bring-up
 
-- [ ] **Finish hardware validation** (#14): IRQ-driven servicing, a full smoltcp stack between
-      two boards, and enough traffic to wrap the rings. `configure()` and polled frame TX/RX
-      already pass on silicon.
-- [ ] **Received frames include the 4-byte FCS** (#15), found on silicon; docs assume it is
-      stripped.
 - [ ] **Write a real non-blocking `Tc6Interface`** (#7) for the actual SPI + DMA peripheral. Only
       `EmbeddedHalImplementation` (fully blocking, `transfer_complete()` always `true`) exists
       today; `on_interrupt`'s yield / re-entry path is exercised only by `PollingFake`. This is
@@ -54,12 +50,13 @@ Open items are tracked as GitHub issues; the numbers are next to each item.
 ## Correctness / robustness
 
 - [ ] **`on_interrupt` ISR duration** (#13) with the blocking interface: up to
-      `MAX_INTERRUPT_STEPS` (64) chunks drained synchronously (~2 ms at 15 MHz SPI). Fine for
-      now; revisit if it bites a real app. Non-issue with a yielding DMA interface.
+      `Config::chunks_per_call` (default 64) chunks drained synchronously (~2.3 ms at 15 MHz SPI), then
+      `Service::CallAgain`. Fine for now; revisit if it bites a real app. Non-issue with a
+      yielding DMA interface.
 
 ## Vendor / performance follow-ups
 
-- [ ] **`lan865x` module** behind a feature flag (#20): `enable_mac()`, rev-B init, FCS strip,
+- [ ] **`lan865x` module** behind a feature flag (#20): `enable_mac()` (incl. the FCS strip), rev-B init,
       MAC address.
 - [ ] **Measure TX chunk-padding overhead** on real traffic (#24) before considering an
       exact-length commit + scratch copy.
@@ -107,6 +104,15 @@ Tracked together in #23.
 
 ## Done
 
+- Receive FCS (#15): stripped by the LAN865x MAC via `MAC_NCFG` bit 17, set in the board crate's
+  `enable_mac()` (moves into the `lan865x` module, #20). Driver docs no longer claim the chip
+  strips it on its own.
+- Hardware validation (#14): `tests/irq.rs` (interrupt-driven servicing, 500 mixed frames
+  wrapping every ring) and `tests/stack.rs` (smoltcp ARP/ICMP/UDP/TCP between the chips).
+  `Config::chunks_per_call` added for one CPU servicing several chips.
+- IRQ-driven servicing on silicon (part of #14): `on_interrupt` returns `Service::CallAgain`
+  at `Config::chunks_per_call`, `on_transmit_ready` removed, `ServiceSignal` wakes a driver starved
+  on a full receive ring.
 - TXC transmit-credit gating; RCA-driven `on_interrupt` drain loop with a step cap.
 - `configure()`: optional `SWRESET`, `RESETC` wait, `IDVER`/`STDCAP` gating, `CONFIG0` +
   `SYNC`, `IMASK0`, `STATUS0` clear, optional PLCA.
