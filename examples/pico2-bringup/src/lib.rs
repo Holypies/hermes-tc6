@@ -487,3 +487,291 @@ pub mod test_frame {
         }
     }
 }
+
+/// Interrupt-driven servicing of both chips, the way an application runs the driver: the
+/// high-priority halves live in statics and only ever run from `IO_IRQ_BANK0`.
+///
+/// - Each chip's IRQ_N raises `IO_IRQ_BANK0` on a falling edge; the handler calls
+///   `on_interrupt()` for that chip.
+/// - The service signal ([`FlagSignal`]: a frame was queued, or receive-ring space the driver
+///   was stalled on was freed) becomes a "kick": [`forward_kicks`](irq_driven::forward_kicks),
+///   called from thread mode, pends the handler, which then calls `on_interrupt()`.
+/// - `Service::CallAgain` makes the handler re-pend itself for that chip.
+/// - Thread mode only touches the smoltcp halves ([`Lo`]).
+///
+/// Each binary using this defines the vector itself and forwards to [`on_io_irq`]:
+///
+/// ```ignore
+/// #[rp235x_hal::pac::interrupt]
+/// fn IO_IRQ_BANK0() {
+///     pico2_bringup::irq_driven::on_io_irq();
+/// }
+/// ```
+///
+/// TC6 IRQ_N only (re-)asserts on a transition (spec 7.7), so a handler exit with IRQ_N still
+/// low means no new edge is coming for that assertion; [`Stats::left_asserted`] counts those.
+///
+/// [`on_io_irq`]: irq_driven::on_io_irq
+/// [`Stats::left_asserted`]: irq_driven::Stats::left_asserted
+pub mod irq_driven {
+    use super::*;
+    use core::cell::RefCell;
+    use core::sync::atomic::AtomicU32;
+    use cortex_m::peripheral::NVIC;
+    use critical_section::Mutex;
+    use hermes_tc6::registers::{addr, mms};
+    use hermes_tc6::tc6_driver::{Config, Service};
+    use rp235x_hal::gpio::Interrupt::EdgeLow;
+
+    static CHIP_A: Mutex<RefCell<Option<(Hi, IrqPin)>>> = Mutex::new(RefCell::new(None));
+    static CHIP_B: Mutex<RefCell<Option<(HiB, IrqPinB)>>> = Mutex::new(RefCell::new(None));
+
+    /// Thread mode has seen the chip's service signal; the handler should run `on_interrupt()`.
+    static KICK_A: AtomicBool = AtomicBool::new(false);
+    static KICK_B: AtomicBool = AtomicBool::new(false);
+
+    /// The last `on_interrupt()` returned `CallAgain`: run it again even without an edge or kick.
+    static AGAIN_A: AtomicBool = AtomicBool::new(false);
+    static AGAIN_B: AtomicBool = AtomicBool::new(false);
+
+    /// What the interrupt handler did for one chip.
+    pub struct Stats {
+        /// Falling edges on IRQ_N that reached the handler.
+        pub edges: AtomicU32,
+        /// Service-signal kicks handled.
+        pub kicks: AtomicU32,
+        /// `on_interrupt()` calls that returned `CallAgain`.
+        pub call_again: AtomicU32,
+        /// Handler exits with IRQ_N still low (no new edge is coming for that assertion).
+        pub left_asserted: AtomicU32,
+        /// Driver calls that returned `Err`.
+        pub errors: AtomicU32,
+    }
+
+    impl Stats {
+        const fn new() -> Self {
+            Self {
+                edges: AtomicU32::new(0),
+                kicks: AtomicU32::new(0),
+                call_again: AtomicU32::new(0),
+                left_asserted: AtomicU32::new(0),
+                errors: AtomicU32::new(0),
+            }
+        }
+
+        pub fn get(c: &AtomicU32) -> u32 {
+            c.load(Ordering::Relaxed)
+        }
+    }
+
+    pub static STATS_A: Stats = Stats::new();
+    pub static STATS_B: Stats = Stats::new();
+
+    /// `Config::chunks_per_call` for both chips (see `bring_up`).
+    pub const CHUNKS_PER_CALL: u32 = 8;
+
+    /// Peripheral clock, saved by [`start`] for [`set_spi`].
+    static PERI_HZ: AtomicU32 = AtomicU32::new(0);
+
+    /// The smoltcp halves and a timer, as handed back by [`start`].
+    pub struct Link {
+        pub lo_a: Lo,
+        pub lo_b: Lo,
+        pub timer: Timer,
+    }
+
+    /// Reset and bring up both chips (polled), set the SPI clock to `spi_hz`, then hand the
+    /// high-priority halves to the interrupt handler and unmask it. Once per boot.
+    pub fn start(spi_hz: u32) -> Link {
+        let mut b = init_both();
+        b.ctl_a.hw_reset();
+        b.ctl_b.hw_reset();
+        let peri_hz = b.ctl_a.peri_hz;
+        PERI_HZ.store(peri_hz.to_Hz(), Ordering::Relaxed);
+        let (mut hi_a, lo_a) = take_driver(b.a);
+        let (mut hi_b, lo_b) = take_driver_b(b.b);
+        bring_up(&mut hi_a, "A");
+        bring_up(&mut hi_b, "B");
+        if spi_hz != SPI_HZ {
+            let got_a = set_spi_hz(hi_a.interface_mut(), peri_hz, spi_hz);
+            let got_b = set_spi_hz_b(hi_b.interface_mut(), peri_hz, spi_hz);
+            defmt::info!("SPI clock: A {=u32} Hz, B {=u32} Hz", got_a, got_b);
+        }
+
+        let mut irq_a = b.ctl_a.irq_n;
+        let mut irq_b = b.ctl_b.irq_n;
+        irq_a.clear_interrupt(EdgeLow);
+        irq_b.clear_interrupt(EdgeLow);
+        irq_a.set_interrupt_enabled(EdgeLow, true);
+        irq_b.set_interrupt_enabled(EdgeLow, true);
+        critical_section::with(|cs| {
+            CHIP_A.borrow_ref_mut(cs).replace((hi_a, irq_a));
+            CHIP_B.borrow_ref_mut(cs).replace((hi_b, irq_b));
+        });
+        // SAFETY: the handler only touches the statics above, through the critical section.
+        unsafe { NVIC::unmask(pac::Interrupt::IO_IRQ_BANK0) };
+
+        Link {
+            lo_a,
+            lo_b,
+            timer: b.ctl_a.timer,
+        }
+    }
+
+    /// `configure()`, enable the MAC (promiscuous, FCS stripped), and release the post-reset
+    /// IRQ_N, all polled before the interrupt is enabled.
+    fn bring_up<T: Tc6Interface<Error: core::fmt::Debug>>(hi: &mut Driver<T>, name: &str) {
+        // One handler services both chips, so keep each call short: while it drains one chip
+        // the other's receive buffer (~48 chunks on the LAN8651) must not overflow. With the
+        // default 64, sustained traffic lost frames to RXBOE (2026-11-30).
+        let cfg = Config {
+            chunks_per_call: CHUNKS_PER_CALL,
+            ..Config::default()
+        };
+        if let Err(e) = hi.configure(&cfg) {
+            defmt::panic!(
+                "{=str}: configure() failed: {}",
+                name,
+                defmt::Debug2Format(&e)
+            );
+        }
+        enable_mac(hi, true).unwrap();
+        let ncr = hi.read_register(mms::MAC, lan865x::MAC_NCR).unwrap();
+        let both = lan865x::NCR_TXEN | lan865x::NCR_RXEN;
+        defmt::assert_eq!(ncr & both, both, "MAC TX/RX enable did not stick");
+        let _ = hi.on_interrupt().unwrap();
+    }
+
+    /// Run one chip's driver if anything asked for it: an IRQ_N edge, a kick, or a previous
+    /// `CallAgain`. On `CallAgain`, re-pend the handler.
+    fn service<T: Tc6Interface>(
+        hi: &mut Driver<T>,
+        edge: bool,
+        kick: &AtomicBool,
+        again: &AtomicBool,
+        stats: &Stats,
+    ) {
+        let kicked = kick.swap(false, Ordering::AcqRel);
+        let was_again = again.swap(false, Ordering::AcqRel);
+        if kicked {
+            stats.kicks.fetch_add(1, Ordering::Relaxed);
+        }
+        if edge {
+            stats.edges.fetch_add(1, Ordering::Relaxed);
+        }
+        if !(edge || kicked || was_again) {
+            return;
+        }
+        match hi.on_interrupt() {
+            Ok(Service::WaitForInterrupt) => {}
+            Ok(Service::CallAgain) => {
+                stats.call_again.fetch_add(1, Ordering::Relaxed);
+                again.store(true, Ordering::Release);
+                NVIC::pend(pac::Interrupt::IO_IRQ_BANK0);
+            }
+            Err(_) => {
+                stats.errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The body of the `IO_IRQ_BANK0` handler (see the module docs).
+    pub fn on_io_irq() {
+        critical_section::with(|cs| {
+            if let Some((hi, pin)) = CHIP_A.borrow_ref_mut(cs).as_mut() {
+                // Clear before servicing, so an edge raised while we run re-enters the handler.
+                let edge = pin.interrupt_status(EdgeLow);
+                if edge {
+                    pin.clear_interrupt(EdgeLow);
+                }
+                service(hi, edge, &KICK_A, &AGAIN_A, &STATS_A);
+                if pin.is_low().unwrap() {
+                    STATS_A.left_asserted.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if let Some((hi, pin)) = CHIP_B.borrow_ref_mut(cs).as_mut() {
+                let edge = pin.interrupt_status(EdgeLow);
+                if edge {
+                    pin.clear_interrupt(EdgeLow);
+                }
+                service(hi, edge, &KICK_B, &AGAIN_B, &STATS_B);
+                if pin.is_low().unwrap() {
+                    STATS_B.left_asserted.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+
+    /// Change both SPI clocks while the handler owns the drivers.
+    pub fn set_spi(hz: u32) {
+        critical_section::with(|cs| {
+            let mut a = CHIP_A.borrow_ref_mut(cs);
+            let mut b = CHIP_B.borrow_ref_mut(cs);
+            if let (Some((hi_a, _)), Some((hi_b, _))) = (a.as_mut(), b.as_mut()) {
+                let peri = PERI_HZ.load(Ordering::Relaxed).Hz();
+                let got_a = set_spi_hz(hi_a.interface_mut(), peri, hz);
+                let got_b = set_spi_hz_b(hi_b.interface_mut(), peri, hz);
+                defmt::info!("SPI clock: A {=u32} Hz, B {=u32} Hz", got_a, got_b);
+            }
+        });
+    }
+
+    /// Turn the service signals into kicks for the handler. Call it from the thread-mode loop.
+    pub fn forward_kicks() {
+        let mut pend = false;
+        if take_tx_pending() {
+            KICK_A.store(true, Ordering::Release);
+            pend = true;
+        }
+        if take_tx_pending_b() {
+            KICK_B.store(true, Ordering::Release);
+            pend = true;
+        }
+        if pend {
+            NVIC::pend(pac::Interrupt::IO_IRQ_BANK0);
+        }
+    }
+
+    /// Mask the handler, then log its statistics and each chip's STATUS0 / BUFSTS. Returns the
+    /// two STATUS0 values (A, B) so a test can assert on them. The drivers stay masked after this.
+    pub fn report() -> (Option<u32>, Option<u32>) {
+        NVIC::mask(pac::Interrupt::IO_IRQ_BANK0);
+        critical_section::with(|cs| {
+            let a = CHIP_A
+                .borrow_ref_mut(cs)
+                .as_mut()
+                .and_then(|(hi, pin)| log_chip(hi, pin.is_low().unwrap(), &STATS_A, "A"));
+            let b = CHIP_B
+                .borrow_ref_mut(cs)
+                .as_mut()
+                .and_then(|(hi, pin)| log_chip(hi, pin.is_low().unwrap(), &STATS_B, "B"));
+            (a, b)
+        })
+    }
+
+    fn log_chip<T: Tc6Interface>(
+        hi: &mut Driver<T>,
+        irq_low: bool,
+        s: &Stats,
+        name: &str,
+    ) -> Option<u32> {
+        let s0 = hi.read_register(mms::STANDARD, addr::STATUS0).ok();
+        let bufsts = hi.read_register(mms::STANDARD, addr::BUFSTS).ok();
+        defmt::info!(
+            "{=str}: edges={=u32} kicks={=u32} call_again={=u32} left_asserted={=u32} \
+             errors={=u32} IRQ_N low now={} STATUS0={=?} BUFSTS={=?} (TXC=[15:8], RCA=[7:0]) \
+             exst_pending={}",
+            name,
+            Stats::get(&s.edges),
+            Stats::get(&s.kicks),
+            Stats::get(&s.call_again),
+            Stats::get(&s.left_asserted),
+            Stats::get(&s.errors),
+            irq_low,
+            s0,
+            bufsts,
+            hi.extended_status_pending()
+        );
+        s0
+    }
+}

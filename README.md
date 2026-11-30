@@ -67,7 +67,7 @@ stream of minimum-size frames (on the order of ~1700 clock cycles per frame budg
 - The high-priority side is driven by `on_interrupt()`. Call it from the chip's IRQ line, from
   SPI/DMA transfer-completion, and when `ServiceSignal::signal()` fires (the low-prio side
   queued a frame, or freed receive-ring space the driver was stalled on; the signal should pend
-  the context that calls `on_interrupt()`, not call it directly). If it returns `Service::CallAgain` it stopped at `MAX_CHUNKS_PER_CALL` with work
+  the context that calls `on_interrupt()`, not call it directly). If it returns `Service::CallAgain` it stopped at `Config::chunks_per_call` with work
   left, and the chip will not interrupt again for that work: arrange another call.
 - Register access goes through the high-prio side, in one of two ways:
   - Blocking: `read_register()` / `write_register()` (and the multi-register
@@ -198,7 +198,10 @@ on a Raspberry Pi Pico 2 (see [Hardware bring-up](#hardware-bring-up-pico-2--lan
 18-test on-target suite (control path, reset handling, PLCA registers, footer layout, error
 injection, SPI up to 25 MHz) passes. Since 2026-11-11 frames go both ways between two LAN8651s
 on a twisted pair (42 to 1514 bytes, single and multi-chunk, three queued frames in order), see
-`tests/frames.rs`.
+`tests/frames.rs`. Since 2026-11-30 the drivers also run purely from the IRQ_N interrupt
+(`tests/irq.rs`, including 500 back-to-back frames of mixed sizes with no loss) and a full
+smoltcp stack runs between the chips: ping, UDP echo up to 1472 bytes, and TCP bulk transfers
+of 64 KiB and 256 KiB (`tests/stack.rs`).
 
 `todo.md` tracks the full list. Highlights:
 
@@ -213,8 +216,9 @@ on a twisted pair (42 to 1514 bytes, single and multi-chunk, three queued frames
   cut-through, `CONFIG0.PROTE` protected control transfers, SEQ-bit chunk retransmission.
 - Pre-existing clippy warnings (missing `# Safety` docs, etc.) are unresolved.
 - `fake_tc6` is written from the same reading of the spec as the driver, so a shared
-  misinterpretation is invisible to the tests. Silicon now covers bring-up and the polled data
-  path; the interrupt-driven path and smoltcp on top are not tested on hardware yet.
+  misinterpretation is invisible to the tests. Silicon now covers bring-up, the polled and the
+  interrupt-driven data path, and smoltcp on top; only with the blocking SPI transport (no DMA
+  interface exists yet).
 - **Receive FCS stripping is vendor configuration.** The LAN8651 passes the 4-byte FCS up to
   the host unless `MAC_NCFG` bit 17 is set; the driver hands frames to smoltcp as delivered, so
   set it during bring-up (`examples/pico2-bringup`'s `enable_mac()` does).
@@ -249,6 +253,13 @@ dependencies. It has three parts:
 - `tests/frames.rs` (`cargo test --test frames`): frames between the chips through the smoltcp
   `phy::Device` API, both directions, checking bytes, order and that nothing is re-sent. Both
   drivers are polled; MACs are enabled and promiscuous.
+- `tests/irq.rs` (`cargo test --test irq`): the same kind of transfers with both drivers run
+  only from the IRQ_N GPIO interrupt (`src/lib.rs`'s `irq_driven` module): `CallAgain`
+  handling, a full receive ring that must recover, and 500 back-to-back frames of mixed sizes
+  that must all arrive in order (each ring wraps ~25 times).
+- `tests/stack.rs` (`cargo test --test stack`): a smoltcp `Interface` per chip, interrupt-driven:
+  ARP + ping, UDP echo up to a full frame, and TCP bulk transfers (64 KiB A->B at 1 MHz SPI,
+  256 KiB B->A at ~10.7 MHz, about 41 and 280 kB/s).
 - `tests/wiring_probe.rs` (`cargo test --test wiring_probe`): GPIO-only line checks for when a
   chip doesn't answer. It always passes; read the log.
 
@@ -258,10 +269,15 @@ dependencies. It has three parts:
 | SDI | GPIO11 | GPIO3 | SPI TX (MOSI) |
 | SDO | GPIO12 | GPIO4 | SPI RX (MISO) |
 | CS_N | GPIO13 | GPIO5 | plain GPIO, driven by `embedded-hal-bus` `ExclusiveDevice` |
-| IRQ_N | GPIO14 | GPIO6 | input, pull-up, polled |
+| IRQ_N | GPIO14 | GPIO6 | input, pull-up; polled, or falling-edge `IO_IRQ_BANK0` (`irq_driven`) |
 | RESET_N | GPIO15 | GPIO7 | 10 ms low pulse at boot |
 
 The two chips share power and are joined by a twisted pair, terminated at both ends.
+
+One CPU services both chips here, from one interrupt handler. While it drains one chip the
+other's receive buffer (about 48 chunks) keeps filling from the wire, so `irq_driven` sets
+`Config::chunks_per_call` to 8: with the default 64, sustained traffic overflowed the idle chip
+(`STATUS0.RXBOE`) and lost frames.
 
 Status (2026-11-11): `two_board` passes 6/6 and `frames` 8/8 with both chips on the cable. Each
 chip reports PLCA inactive as a follower until the other starts as coordinator, then active, in
@@ -370,8 +386,7 @@ No peer node is needed for any of these. Ticked items are covered by `tests/sing
 - [ ] **TX into an open line** (no loopback): frames should leave the MAC (CSMA/CD, no PLCA).
       Check that TX credits recover, there is no `TXBOE`, and the MAC statistics counters
       (MMS 1) move. Collision counters on the unterminated line are informative too.
-- [ ] **smoltcp on top**: hook `TC6LowPrio` into a smoltcp `Interface` and send periodic
-      UDP broadcasts / ARP. This exercises `phy::Device` and `ServiceSignal`.
+- [x] **smoltcp on top**: `tests/stack.rs`, ARP, ICMP, UDP and TCP between the two chips.
 
 **Timing and robustness** (logic analyzer on SCLK/CS_N/SDI/SDO/IRQ_N)
 
