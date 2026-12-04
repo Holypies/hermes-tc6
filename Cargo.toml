@@ -34,7 +34,7 @@ heapless = "0.9.3"
 # no default features: the defaults pull in `std` (and `log`), which breaks no_std targets.
 # The driver only needs `phy::Device` + `Medium::Ethernet` (which drags in `socket`, and that
 # requires at least one socket kind, hence `socket-udp`); apps enable the rest themselves.
-smoltcp = { version = "0.13.1", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-udp"] }
+smoltcp = { version = "0.14", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-udp"] }
 
 defmt = { version = "1", optional = true }
 log = { version = "0.4", optional = true }
